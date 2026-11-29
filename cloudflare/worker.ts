@@ -151,10 +151,12 @@ function createRuntimeClients(env: WorkerEnv) {
   const jjumaWebhookSecret = (env.JJUMA_WEBHOOK_SECRET || '').trim();
   const downloadTokenSecret =
     (env.DOWNLOAD_TOKEN_SECRET || '').trim() || jjumaWebhookSecret || serviceRoleKey;
-  const adminAllowlist = (env.ADMIN_EMAIL || '')
+  const configuredAdmins = (env.ADMIN_EMAIL || '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
+  const adminAllowlist =
+    configuredAdmins.length > 0 ? configuredAdmins : ['djspencerug@gmail.com'];
 
   const publicSupabase = createClient(supabaseUrl, supabaseAnonKey);
   const adminSupabase = serviceRoleKey

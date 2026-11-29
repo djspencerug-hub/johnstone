@@ -65,6 +65,8 @@ interface StoreContextValue {
   authLoading: boolean;
   adminStatus: AdminAuthStatus;
   adminError: string | null;
+  passwordRecoveryMode: boolean;
+  clearPasswordRecovery: () => void;
   refreshStore: () => Promise<void>;
   runProductDiagnostic: () => Promise<ProductDiagnosticResult>;
   signInAdmin: (email: string, password: string) => Promise<{ error: string | null }>;
@@ -337,6 +339,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [adminStatus, setAdminStatus] = useState<AdminAuthStatus>('unauthenticated');
   const [adminError, setAdminError] = useState<string | null>(null);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
 
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
@@ -349,15 +352,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const diagnosticRanRef = useRef(false);
 
   const verifyAdminToken = useCallback(
-    async (accessToken: string): Promise<{ status: AdminAuthStatus; error: string | null }> => {
+    async (
+      accessToken: string,
+    ): Promise<{ status: AdminAuthStatus; error: string | null; refreshedSession?: Session | null }> => {
       try {
-        const res = await fetch('/api/admin/session', {
-          headers: { Authorization: `Bearer ${accessToken}` },
+        let tokenToVerify = accessToken;
+        let refreshedSession: Session | null | undefined;
+        let res = await fetch('/api/admin/session', {
+          headers: { Authorization: `Bearer ${tokenToVerify}` },
           cache: 'no-store',
         });
 
+        if (res.status === 401) {
+          const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({
+            data: { session: null },
+          }));
+          if (refreshed?.session?.access_token) {
+            refreshedSession = refreshed.session;
+            tokenToVerify = refreshed.session.access_token;
+            res = await fetch('/api/admin/session', {
+              headers: { Authorization: `Bearer ${tokenToVerify}` },
+              cache: 'no-store',
+            });
+          }
+        }
+
         if (res.ok) {
-          return { status: 'authorized', error: null };
+          return { status: 'authorized', error: null, refreshedSession };
         }
 
         const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -373,6 +394,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           error:
             body.error ||
             'Access denied. This account does not have administrator privileges.',
+          refreshedSession,
         };
       } catch (err) {
         console.error('[StoreProvider] Failed to verify admin session token:', err);
@@ -495,7 +517,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setError(null);
 
       try {
-        const currentSession =
+        let currentSession =
           activeSession !== undefined ? activeSession : sessionRef.current;
 
         let resolvedAdminStatus: AdminAuthStatus = 'unauthenticated';
@@ -504,6 +526,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setAdminError(null);
           const check = await verifyAdminToken(currentSession.access_token);
           if (!mountedRef.current || fetchSeq !== fetchSeqRef.current) return;
+
+          if (check.refreshedSession) {
+            currentSession = check.refreshedSession;
+            sessionRef.current = check.refreshedSession;
+            setSession(check.refreshedSession);
+          }
 
           resolvedAdminStatus = check.status;
           setAdminStatus(check.status);
@@ -651,6 +679,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!mountedRef.current) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+      }
       if (event === 'INITIAL_SESSION' && initialLoaded) {
         return;
       }
@@ -713,6 +744,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setSession(null);
     setAdminStatus('unauthenticated');
     setAdminError(null);
+    setPasswordRecoveryMode(false);
+  }, []);
+
+  const clearPasswordRecovery = useCallback(() => {
+    setPasswordRecoveryMode(false);
   }, []);
 
   return (
@@ -728,6 +764,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         authLoading,
         adminStatus,
         adminError,
+        passwordRecoveryMode,
+        clearPasswordRecovery,
         refreshStore: () => refreshStore(),
         runProductDiagnostic: testSupabaseProductFetch,
         signInAdmin,

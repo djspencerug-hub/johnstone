@@ -84,11 +84,14 @@ function isValidServiceRoleKey(key: string): boolean {
 const SUPABASE_SERVICE_ROLE_KEY = isValidServiceRoleKey(RAW_SERVICE_ROLE_KEY)
   ? RAW_SERVICE_ROLE_KEY
   : '';
+const DEFAULT_ADMIN_EMAIL = 'djspencerug@gmail.com';
 const JJUMA_WEBHOOK_SECRET = process.env.JJUMA_WEBHOOK_SECRET || '';
-const ADMIN_EMAIL_ALLOWLIST = (process.env.ADMIN_EMAIL || '')
+const CONFIGURED_ADMIN_EMAILS = (process.env.ADMIN_EMAIL || '')
   .split(',')
   .map((e) => e.trim().toLowerCase())
   .filter(Boolean);
+const ADMIN_EMAIL_ALLOWLIST =
+  CONFIGURED_ADMIN_EMAILS.length > 0 ? CONFIGURED_ADMIN_EMAILS : [DEFAULT_ADMIN_EMAIL];
 
 const PRIMARY_ASSET_BUCKET = 'oms-assets';
 const FALLBACK_ASSET_BUCKET = 'store-assets';

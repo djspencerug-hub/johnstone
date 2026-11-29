@@ -64,6 +64,8 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
     authLoading,
     adminStatus,
     adminError,
+    passwordRecoveryMode,
+    clearPasswordRecovery,
     refreshStore,
     signInAdmin,
     signOutAdmin,
@@ -73,6 +75,9 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
+  const [resetMode, setResetMode] = useState(false);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [sendingReset, setSendingReset] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [modalState, setModalState] = useState<{
@@ -207,9 +212,21 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
     }
   }, [session, adminStatus, visitChecked, loadAdminOperations]);
 
+  useEffect(() => {
+    if (passwordRecoveryMode && adminStatus === 'authorized') {
+      setActiveTab('settings');
+      setActionBanner({
+        type: 'success',
+        text: 'Supabase recovery verified. Set your new administrator password below.',
+      });
+      clearPasswordRecovery();
+    }
+  }, [passwordRecoveryMode, adminStatus, clearPasswordRecovery]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setResetMessage(null);
     setLoggingIn(true);
     const { error } = await signInAdmin(loginEmail, loginPassword);
     if (error) {
@@ -218,6 +235,34 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
       setLoginPassword('');
     }
     setLoggingIn(false);
+  };
+
+  const handleSendPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setResetMessage(null);
+    const email = loginEmail.trim();
+    if (!email) {
+      setLoginError('Enter your Supabase admin email first.');
+      return;
+    }
+    setSendingReset(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: `${window.location.origin}/admin`,
+      });
+      if (error) {
+        setLoginError(error.message);
+      } else {
+        setResetMessage(
+          `Password reset link sent to ${email}. Open the email and click the link to return to /admin.`,
+        );
+      }
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Unable to send reset email.');
+    } finally {
+      setSendingReset(false);
+    }
   };
 
   const runDiagnostics = async () => {
@@ -520,62 +565,129 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                 </button>
               </div>
 
-              <form onSubmit={handleLogin} className="mt-6 space-y-4">
-                <div>
-                  <label htmlFor="admin-email" className="block text-xs font-medium text-zinc-300">
-                    Admin Email
-                  </label>
-                  <input
-                    id="admin-email"
-                    type="email"
-                    required
-                    autoFocus
-                    autoComplete="username"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="Enter authorized admin email"
-                    className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
-                  />
-                </div>
+              {resetMode ? (
+                <form onSubmit={handleSendPasswordReset} className="mt-6 space-y-4">
+                  <div>
+                    <label htmlFor="reset-email" className="block text-xs font-medium text-zinc-300">
+                      Supabase Admin Email
+                    </label>
+                    <input
+                      id="reset-email"
+                      type="email"
+                      required
+                      autoFocus
+                      autoComplete="username"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="djspencerug@gmail.com"
+                      className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
 
-                <div>
-                  <label htmlFor="admin-pass" className="block text-xs font-medium text-zinc-300">
-                    Password
-                  </label>
-                  <input
-                    id="admin-pass"
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
-                  />
-                </div>
+                  {loginError && (
+                    <p role="alert" className="text-xs text-rose-400">
+                      {loginError}
+                    </p>
+                  )}
 
-                {loginError && (
-                  <p role="alert" className="text-xs text-rose-400">
-                    {loginError}
-                  </p>
-                )}
+                  {resetMessage && (
+                    <p role="status" className="text-xs text-emerald-400">
+                      {resetMessage}
+                    </p>
+                  )}
 
-                <button
-                  type="submit"
-                  disabled={loggingIn}
-                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
-                >
-                  {loggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  <span>Sign In with Supabase Auth</span>
-                </button>
-              </form>
+                  <button
+                    type="submit"
+                    disabled={sendingReset}
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60 cursor-pointer"
+                  >
+                    {sendingReset ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    <span>Send Supabase Password Reset</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetMode(false);
+                      setLoginError(null);
+                      setResetMessage(null);
+                    }}
+                    className="w-full text-center text-xs font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                  >
+                    Back to password sign in
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleLogin} className="mt-6 space-y-4">
+                  <div>
+                    <label htmlFor="admin-email" className="block text-xs font-medium text-zinc-300">
+                      Admin Email
+                    </label>
+                    <input
+                      id="admin-email"
+                      type="email"
+                      required
+                      autoFocus
+                      autoComplete="username"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="Enter authorized admin email"
+                      className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="admin-pass" className="block text-xs font-medium text-zinc-300">
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetMode(true);
+                          setLoginError(null);
+                          setResetMessage(null);
+                        }}
+                        className="text-xs font-medium text-blue-400 hover:text-blue-300 cursor-pointer"
+                      >
+                        Forgot password?
+                      </button>
+                    </div>
+                    <input
+                      id="admin-pass"
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {loginError && (
+                    <p role="alert" className="text-xs text-rose-400">
+                      {loginError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loggingIn}
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60 cursor-pointer"
+                  >
+                    {loggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    <span>Sign In with Supabase Auth</span>
+                  </button>
+                </form>
+              )}
 
               <div className="mt-5 flex items-center justify-between gap-2 border-t border-[#1D202C] pt-4 text-xs text-zinc-500">
-                <span>Verified administrators only.</span>
+                <span>Linked to Supabase ({SUPABASE_PROJECT_REF})</span>
                 <button
                   type="button"
                   onClick={leaveAdminRoute}
-                  className="font-medium text-zinc-400 hover:text-zinc-200"
+                  className="font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
                 >
                   Back to Store
                 </button>
@@ -614,14 +726,23 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                   'This signed-in account does not have administrator permissions for One Music Store.'}
               </p>
               <p className="mt-2 text-xs text-zinc-500">
-                Signed in as: <span className="text-zinc-300">{session.user.email}</span>
+                Signed in as: <span className="text-zinc-300">{session.user.email}</span> · Project{' '}
+                <span className="font-mono-tabular text-zinc-400">{SUPABASE_PROJECT_REF}</span>
               </p>
 
               <div className="mt-6 flex flex-wrap gap-3">
                 <button
                   type="button"
+                  onClick={() => refreshStore()}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Retry Verification</span>
+                </button>
+                <button
+                  type="button"
                   onClick={signOutAdmin}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 cursor-pointer"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   <span>Sign Out</span>
@@ -629,7 +750,7 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                 <button
                   type="button"
                   onClick={leaveAdminRoute}
-                  className="inline-flex min-h-[40px] items-center rounded-lg border border-[#2A2F3F] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-blue-500/50"
+                  className="inline-flex min-h-[40px] items-center rounded-lg border border-[#2A2F3F] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-blue-500/50 cursor-pointer"
                 >
                   Return to Store
                 </button>
