@@ -484,24 +484,46 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
     }
 
     const dataObj = (payload.data as Record<string, unknown> | undefined) || payload;
+    const dataCustomer = (dataObj.customer as Record<string, unknown> | undefined) || undefined;
+    const rootCustomer = (payload.customer as Record<string, unknown> | undefined) || undefined;
+    const dataMetadata = (dataObj.metadata as Record<string, unknown> | undefined) || undefined;
+    const rootMetadata = (payload.metadata as Record<string, unknown> | undefined) || undefined;
+
     const txId = String(
-      dataObj.transaction_id || dataObj.tx_id || dataObj.id || '',
+      dataObj.transaction_id || payload.transaction_id || dataObj.tx_id || dataObj.id || '',
     ).trim();
     const orderRef = String(
       dataObj.order_reference ||
+        dataObj.order_id ||
+        dataMetadata?.order_id ||
         dataObj.reference ||
         dataObj.tx_ref ||
         dataObj.merchant_reference ||
+        payload.order_id ||
+        rootMetadata?.order_id ||
+        payload.reference ||
+        payload.tx_ref ||
+        payload.merchant_reference ||
         '',
     ).trim();
     const webhookEmail = String(
-      dataObj.customer_email || dataObj.payer_email || dataObj.email || '',
+      dataObj.customer_email ||
+        dataCustomer?.email ||
+        dataObj.payer_email ||
+        dataObj.email ||
+        payload.customer_email ||
+        rootCustomer?.email ||
+        '',
     )
       .trim()
       .toLowerCase();
-    const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? 0);
-    const currency = String(dataObj.currency || 'UGX').trim().toUpperCase();
-    const payloadStatus = String(dataObj.status || payload.status || '').trim().toLowerCase();
+    const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? payload.amount ?? 0);
+    const currency = String(dataObj.currency || payload.currency || 'UGX').trim().toUpperCase();
+    const payloadStatus = String(
+      dataObj.payment_status || dataObj.status || payload.payment_status || payload.status || '',
+    )
+      .trim()
+      .toLowerCase();
 
     if (deliveryId) {
       const { data: existingEv } = await runtime.adminSupabase
@@ -512,6 +534,17 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (existingEv) {
         return jsonResponse({ ok: true, idempotent: true });
       }
+    }
+
+    const informationalEvents = new Set([
+      'payment.started',
+      'settlement.pending',
+      'settlement.available',
+      'settlement.completed',
+      'withdrawal.paid',
+    ]);
+    if (informationalEvents.has(eventType)) {
+      return jsonResponse({ ok: true, ignored: true, event: eventType });
     }
 
     const safeRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -635,7 +668,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
     ) {
       if (!isConfirmedPaidStatus(nextStatus)) nextStatus = 'cancelled';
     } else {
-      return jsonResponse({ error: `Unsupported event type: ${eventType}` }, 400);
+      return jsonResponse({ ok: true, ignored: true, event: eventType || 'unknown' });
     }
 
     const deliveryStatus =
@@ -1095,25 +1128,142 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       }
 
       const order = orders[0] as Record<string, unknown>;
-      const resolvedRef = String(order.order_reference || order.jjuma_transaction_id || order.id);
-      const isPaid = isConfirmedPaidStatus(order.status);
+      let isPaid = isConfirmedPaidStatus(order.status);
 
+      const orderTxId = String(order.jjuma_transaction_id || '').trim();
+      if (
+        !isPaid &&
+        String(order.status || 'pending').toLowerCase() === 'pending' &&
+        /^TXN-[A-Za-z0-9_-]+$/i.test(orderTxId)
+      ) {
+        try {
+          const linkRes = await fetch(
+            `https://api.jjuma.com/api/pay/${encodeURIComponent(orderTxId)}`,
+            { headers: { Accept: 'application/json' } },
+          );
+          if (linkRes.ok) {
+            const linkJson = (await linkRes.json().catch(() => ({}))) as {
+              link?: {
+                is_system_link?: boolean;
+                transaction_id?: string;
+                external_order_id?: string;
+                metadata?: { order_id?: string };
+                customer_email?: string;
+                reference_code?: string;
+              };
+            };
+            const link = linkJson.link;
+            const orderEmailLower = String(order.customer_email || '').trim().toLowerCase();
+            const linkEmailLower = String(link?.customer_email || '').trim().toLowerCase();
+            const ownerMatches = Boolean(
+              link &&
+                link.is_system_link === true &&
+                String(link.transaction_id || '').toUpperCase() === orderTxId.toUpperCase() &&
+                ((link.external_order_id && String(link.external_order_id) === String(order.id)) ||
+                  (link.metadata?.order_id && String(link.metadata.order_id) === String(order.id)) ||
+                  (linkEmailLower && linkEmailLower === orderEmailLower)),
+            );
+
+            if (ownerMatches && link?.reference_code) {
+              const cbRes = await fetch(
+                `https://api.jjuma.com/api/pay/${encodeURIComponent(orderTxId)}/callback?ref=${encodeURIComponent(link.reference_code)}`,
+                { headers: { Accept: 'application/json' } },
+              );
+              if (cbRes.ok) {
+                const cbJson = (await cbRes.json().catch(() => ({}))) as {
+                  status?: string;
+                  provider_verification_required?: boolean;
+                  provider_verified?: boolean;
+                  completion_verified?: boolean;
+                  transaction?: {
+                    transaction_id?: string;
+                    amount?: number;
+                    currency?: string;
+                    status?: string;
+                    payment_status?: string;
+                  };
+                };
+                const tx = cbJson.transaction;
+                const txStatus = tx?.payment_status || tx?.status || cbJson.status;
+                const verifiedAmount = Number(tx?.amount ?? 0);
+                const verifiedCurrency = String(tx?.currency || '').trim().toUpperCase();
+                const expectedCurrency = String(order.currency || 'UGX').trim().toUpperCase();
+
+                const isGatewayPaid =
+                  Boolean(tx) &&
+                  String(tx?.transaction_id || '').toUpperCase() === orderTxId.toUpperCase() &&
+                  cbJson.completion_verified === true &&
+                  (cbJson.provider_verification_required !== true ||
+                    cbJson.provider_verified === true) &&
+                  isConfirmedPaidStatus(txStatus) &&
+                  Math.abs(Number(order.amount || 0) - verifiedAmount) <= 0.01 &&
+                  verifiedCurrency === expectedCurrency;
+
+                if (isGatewayPaid) {
+                  const upd = await runtime.adminSupabase
+                    .from('payment_orders')
+                    .update({
+                      status: 'paid',
+                      delivery_status: 'unlocked_on_site',
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', order.id);
+
+                  if (
+                    upd.error &&
+                    /column|delivery_status|updated_at/i.test(upd.error.message)
+                  ) {
+                    await runtime.adminSupabase
+                      .from('payment_orders')
+                      .update({ status: 'paid' })
+                      .eq('id', order.id);
+                  }
+
+                  await runtime.adminSupabase
+                    .from('payment_events')
+                    .insert({
+                      order_id: order.id,
+                      jjuma_transaction_id: orderTxId,
+                      event_type: 'jjuma.api_verified',
+                      processing_status: 'processed_paid',
+                      diagnostic_info: `Verified directly via JJuma API (${link.reference_code})`,
+                    })
+                    .then(() => undefined, () => undefined);
+
+                  order.status = 'paid';
+                  order.delivery_status = 'unlocked_on_site';
+                  isPaid = true;
+                }
+              }
+            }
+          }
+        } catch {
+          // keep current DB state on transient JJuma verification timeout
+        }
+      }
+
+      const resolvedRef = String(order.order_reference || order.jjuma_transaction_id || order.id);
+
+      let productName =
+        typeof order.product_name === 'string' && order.product_name.trim()
+          ? order.product_name.trim()
+          : '';
       let authorizedDownloadEndpoint: string | null = null;
       let deliveryInstructions: string | null = null;
       let hasDownloadFile = false;
 
-      if (isPaid) {
-        const dlToken = await signDownloadToken(runtime.downloadTokenSecret, resolvedRef, email, 900);
-        authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
-
-        if (order.pack_id) {
-          const { data: product } = await runtime.adminSupabase
-            .from('music_packs')
-            .select('*')
-            .eq('id', order.pack_id)
-            .maybeSingle();
-          if (product) {
-            const pRec = product as Record<string, unknown>;
+      if (order.pack_id && (isPaid || !productName)) {
+        const { data: product } = await runtime.adminSupabase
+          .from('music_packs')
+          .select('*')
+          .eq('id', order.pack_id)
+          .maybeSingle();
+        if (product) {
+          const pRec = product as Record<string, unknown>;
+          if (!productName && typeof pRec.name === 'string' && pRec.name.trim()) {
+            productName = pRec.name.trim();
+          }
+          if (isPaid) {
             if (typeof pRec.delivery_instructions === 'string') {
               deliveryInstructions = pRec.delivery_instructions;
             }
@@ -1125,11 +1275,16 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         }
       }
 
+      if (isPaid) {
+        const dlToken = await signDownloadToken(runtime.downloadTokenSecret, resolvedRef, email, 900);
+        authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
+      }
+
       return jsonResponse({
         found: true,
         order: {
           order_reference: resolvedRef,
-          product_name: order.product_name || 'Digital Purchase',
+          product_name: productName || 'Digital Purchase',
           amount: order.amount || 0,
           currency: order.currency || 'UGX',
           status: isPaid ? 'paid' : String(order.status || 'pending').toLowerCase(),

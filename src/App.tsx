@@ -11,7 +11,10 @@ import { MusicLibraryPage } from './pages/MusicLibraryPage';
 import { DjSoftwarePage } from './pages/DjSoftwarePage';
 import { SupportPage } from './pages/SupportPage';
 import { AdminPage } from './pages/AdminPage';
+import { loadPendingOrder } from './lib/pendingOrder';
 import type { Product, SectionSlug } from './types/store';
+
+const GATEWAY_RETURN_WINDOW_MS = 30 * 60 * 1000;
 
 function resolveRouteFromLocation(): SectionSlug {
   if (typeof window === 'undefined') return 'home';
@@ -26,15 +29,23 @@ function resolveRouteFromLocation(): SectionSlug {
   if (path === '/support' || hash === '#contact') return 'support';
   if (path === '/admin' || path === '/admin.html') return 'admin';
 
-  if (
-    path === '/' &&
-    (params.has('ref') ||
+  if (path === '/') {
+    if (
+      params.has('ref') ||
       params.has('order_reference') ||
       params.has('transaction_id') ||
       params.has('tx_ref') ||
-      params.has('reference'))
-  ) {
-    return 'order-status';
+      params.has('reference')
+    ) {
+      return 'order-status';
+    }
+    const pending = loadPendingOrder();
+    if (
+      pending?.opened_gateway_at &&
+      Date.now() - pending.opened_gateway_at <= GATEWAY_RETURN_WINDOW_MS
+    ) {
+      return 'order-status';
+    }
   }
 
   return 'home';

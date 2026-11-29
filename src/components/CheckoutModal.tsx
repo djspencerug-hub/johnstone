@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,7 +17,7 @@ import {
   clearPendingOrder,
   loadPendingOrder,
   savePendingOrder,
-  updatePendingOrderStatus,
+  updatePendingOrder,
 } from '../lib/pendingOrder';
 import { buildWhatsAppUrl, parsePriceInfo } from '../lib/supabase';
 import type { CheckoutResult, Product } from '../types/store';
@@ -40,6 +40,7 @@ type DownloadProgressStage =
 interface OrderLookupStatus {
   status: OrderPaymentState;
   downloadLocked: boolean;
+  hasDownloadFile: boolean;
   downloadUrl: string | null;
   deliveryInstructions: string | null;
 }
@@ -78,6 +79,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   const [downloadedBytes, setDownloadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const autoDownloadedRef = useRef<string | null>(null);
 
   useEffect(() => {
     setError(null);
@@ -88,6 +90,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     setDownloadedBytes(0);
     setTotalBytes(null);
     setDownloadError(null);
+    autoDownloadedRef.current = null;
 
     if (!product?.id) {
       setResult(null);
@@ -113,6 +116,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
       setOrderLookup({
         status: normalizePaymentState(saved.status),
         downloadLocked: normalizePaymentState(saved.status) !== 'paid',
+        hasDownloadFile: true,
         downloadUrl: null,
         deliveryInstructions: null,
       });
@@ -142,8 +146,10 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           found?: boolean;
           error?: string;
           order?: {
+            order_reference?: string;
             status?: string;
             download_locked?: boolean;
+            has_download_file?: boolean;
             download_url?: string | null;
             delivery_instructions?: string | null;
           };
@@ -167,23 +173,32 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
         const normalizedStatus = normalizePaymentState(body.order.status);
         const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
+        const hasFile = body.order.has_download_file !== false;
+        const resolvedOrderRef = body.order.order_reference || result.order_reference;
+
         const nextLookup: OrderLookupStatus = {
           status: normalizedStatus,
           downloadLocked: locked,
+          hasDownloadFile: hasFile,
           downloadUrl: body.order.download_url || null,
           deliveryInstructions: body.order.delivery_instructions || null,
         };
         setOrderLookup(nextLookup);
-        updatePendingOrderStatus(result.order_reference, normalizedStatus);
+        updatePendingOrder({
+          order_reference: resolvedOrderRef,
+          status: normalizedStatus,
+        });
 
         if (!locked && nextLookup.downloadUrl) {
           setStatusFeedback(null);
-          setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
+          if (hasFile) {
+            setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
+          }
         } else {
           setDownloadStage('locked');
           if (manual && normalizedStatus === 'pending') {
             setStatusFeedback(
-              'Payment is still pending confirmation from JJuma Pay. Complete payment in the JJuma tab — your download button unlocks automatically once settled.',
+              'Payment is still pending confirmation from JJuma Pay. Complete payment in the JJuma tab — your download starts automatically once settled.',
             );
           }
         }
@@ -204,7 +219,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     if (!result?.success || !result.order_reference) return;
     void checkOrderProgress(false);
 
-    if (orderLookup?.status && orderLookup.status !== 'pending' && orderLookup.downloadUrl) {
+    if (orderLookup?.status && orderLookup.status !== 'pending' && !orderLookup.downloadLocked) {
       return;
     }
 
@@ -230,7 +245,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     result?.success,
     result?.order_reference,
     orderLookup?.status,
-    orderLookup?.downloadUrl,
+    orderLookup?.downloadLocked,
     checkOrderProgress,
   ]);
 
@@ -288,10 +303,12 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
       setOrderLookup({
         status: 'pending',
         downloadLocked: true,
+        hasDownloadFile: true,
         downloadUrl: null,
         deliveryInstructions: null,
       });
       setDownloadStage('locked');
+      autoDownloadedRef.current = null;
     } catch (err) {
       setError(
         err instanceof Error
@@ -305,6 +322,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
   const handleResetOrder = () => {
     clearPendingOrder();
+    autoDownloadedRef.current = null;
     setResult(null);
     setOrderLookup(null);
     setStatusFeedback(null);
@@ -312,8 +330,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     setDownloadError(null);
   };
 
-  const handleStartDownload = async () => {
-    if (!orderLookup?.downloadUrl) return;
+  const startDownload = useCallback(async (downloadUrl: string, packName: string) => {
     setDownloadError(null);
     setDownloadStage('preparing');
     setDownloadPercent(10);
@@ -321,8 +338,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     setTotalBytes(null);
 
     try {
-      const sep = orderLookup.downloadUrl.includes('?') ? '&' : '?';
-      const metaRes = await fetch(`${orderLookup.downloadUrl}${sep}format=json`, {
+      const sep = downloadUrl.includes('?') ? '&' : '?';
+      const metaRes = await fetch(`${downloadUrl}${sep}format=json`, {
         cache: 'no-store',
       });
       const meta = (await metaRes.json().catch(() => ({}))) as {
@@ -359,7 +376,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           const blobUrl = URL.createObjectURL(blob);
           const anchor = document.createElement('a');
           anchor.href = blobUrl;
-          anchor.download = `${product.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'download'}`;
+          anchor.download = `${packName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'download'}`;
           document.body.appendChild(anchor);
           anchor.click();
           anchor.remove();
@@ -390,7 +407,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           type: fileRes.headers.get('content-type') || 'application/octet-stream',
         });
         const urlPath = new URL(targetUrl).pathname;
-        const rawFilename = urlPath.slice(urlPath.lastIndexOf('/') + 1) || `${product.name}.zip`;
+        const rawFilename = urlPath.slice(urlPath.lastIndexOf('/') + 1) || `${packName}.zip`;
         const blobUrl = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = blobUrl;
@@ -408,7 +425,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         // trigger direct browser download navigation and mark handoff complete.
         setDownloadPercent(100);
         setDownloadStage('completed');
-        window.location.assign(orderLookup.downloadUrl);
+        window.location.assign(downloadUrl);
       }
     } catch (err) {
       setDownloadStage('error');
@@ -417,7 +434,36 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         err instanceof Error ? err.message : 'Unable to start download. Please retry.',
       );
     }
+  }, []);
+
+  const handleStartDownload = async () => {
+    if (!orderLookup?.downloadUrl) return;
+    await startDownload(orderLookup.downloadUrl, product.name);
   };
+
+  useEffect(() => {
+    if (
+      !result?.order_reference ||
+      !orderLookup ||
+      orderLookup.status !== 'paid' ||
+      orderLookup.downloadLocked ||
+      !orderLookup.downloadUrl ||
+      !orderLookup.hasDownloadFile
+    ) {
+      return;
+    }
+
+    const saved = loadPendingOrder();
+    if (saved?.auto_downloaded_at) {
+      autoDownloadedRef.current = result.order_reference;
+      return;
+    }
+    if (autoDownloadedRef.current === result.order_reference) return;
+
+    autoDownloadedRef.current = result.order_reference;
+    updatePendingOrder({ auto_downloaded_at: Date.now() });
+    void startDownload(orderLookup.downloadUrl, product.name);
+  }, [result?.order_reference, orderLookup, product.name, startDownload]);
 
   const whatsappContact = buildWhatsAppUrl(
     settings.whatsapp,
@@ -427,6 +473,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   const currentPaymentStatus: OrderPaymentState = orderLookup?.status || 'pending';
   const isPaidUnlocked =
     currentPaymentStatus === 'paid' && !orderLookup?.downloadLocked && Boolean(orderLookup?.downloadUrl);
+  const hasDownloadFile = orderLookup?.hasDownloadFile !== false;
 
   const overallProgressPercent =
     currentPaymentStatus === 'failed' || currentPaymentStatus === 'cancelled'
@@ -510,7 +557,9 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                           : downloadStage === 'error'
                             ? 'Download Error'
                             : isPaidUnlocked
-                              ? 'Payment Confirmed · Download Unlocked'
+                              ? hasDownloadFile
+                                ? 'Payment Confirmed · Download Unlocked'
+                                : 'Payment Confirmed · File Pending Upload'
                               : currentPaymentStatus === 'failed'
                                 ? 'Payment Failed · Download Locked'
                                 : currentPaymentStatus === 'cancelled'
@@ -583,7 +632,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                   <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                   <span>
                     Complete payment in the JJuma Pay tab. This window checks automatically every 3
-                    seconds and unlocks your Download button as soon as JJuma Pay confirms.
+                    seconds and starts your download as soon as JJuma Pay confirms.
                   </span>
                 </p>
               )}
@@ -606,32 +655,57 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
             </div>
 
             {isPaidUnlocked ? (
-              <button
-                type="button"
-                onClick={handleStartDownload}
-                disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
-              >
-                {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>Downloading ({overallProgressPercent}%)</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="h-4 w-4" />
-                    <span>
-                      {downloadStage === 'completed' ? 'Download Files Again' : 'Download Files Now'}
-                    </span>
-                  </>
-                )}
-              </button>
+              hasDownloadFile ? (
+                <button
+                  type="button"
+                  onClick={handleStartDownload}
+                  disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
+                >
+                  {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Downloading ({overallProgressPercent}%)</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-4 w-4" />
+                      <span>
+                        {downloadStage === 'completed'
+                          ? 'Download Files Again'
+                          : 'Download Files Now'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                  <p>
+                    Payment confirmed! No download link has been attached to{' '}
+                    <strong>{product.name}</strong> yet. Message One Music Store on WhatsApp with
+                    your order reference for instant delivery.
+                  </p>
+                  <a
+                    href={buildWhatsAppUrl(
+                      settings.whatsapp,
+                      `Hello One Music Store, my payment is confirmed for "${product.name}" (Ref: ${result.order_reference || ''}). Please send my download link.`,
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <span>Get File via WhatsApp</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              )
             ) : (
               <>
                 <a
                   href={result.payment_url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={() => updatePendingOrder({ opened_gateway_at: Date.now() })}
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
                 >
                   <span>Proceed to JJuma Pay</span>

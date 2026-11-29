@@ -105,22 +105,46 @@ Deno.serve(async (req) => {
   }
 
   const dataObj = (payload.data as Record<string, unknown> | undefined) || payload;
-  const txId = String(dataObj.transaction_id || dataObj.tx_id || dataObj.id || '').trim();
+  const dataCustomer = (dataObj.customer as Record<string, unknown> | undefined) || undefined;
+  const rootCustomer = (payload.customer as Record<string, unknown> | undefined) || undefined;
+  const dataMetadata = (dataObj.metadata as Record<string, unknown> | undefined) || undefined;
+  const rootMetadata = (payload.metadata as Record<string, unknown> | undefined) || undefined;
+
+  const txId = String(
+    dataObj.transaction_id || payload.transaction_id || dataObj.tx_id || dataObj.id || '',
+  ).trim();
   const orderRef = String(
     dataObj.order_reference ||
+      dataObj.order_id ||
+      dataMetadata?.order_id ||
       dataObj.reference ||
       dataObj.tx_ref ||
       dataObj.merchant_reference ||
+      payload.order_id ||
+      rootMetadata?.order_id ||
+      payload.reference ||
+      payload.tx_ref ||
+      payload.merchant_reference ||
       '',
   ).trim();
   const webhookEmail = String(
-    dataObj.customer_email || dataObj.payer_email || dataObj.email || '',
+    dataObj.customer_email ||
+      dataCustomer?.email ||
+      dataObj.payer_email ||
+      dataObj.email ||
+      payload.customer_email ||
+      rootCustomer?.email ||
+      '',
   )
     .trim()
     .toLowerCase();
-  const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? 0);
-  const currency = String(dataObj.currency || 'UGX').trim().toUpperCase();
-  const payloadStatus = String(dataObj.status || payload.status || '').trim().toLowerCase();
+  const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? payload.amount ?? 0);
+  const currency = String(dataObj.currency || payload.currency || 'UGX').trim().toUpperCase();
+  const payloadStatus = String(
+    dataObj.payment_status || dataObj.status || payload.payment_status || payload.status || '',
+  )
+    .trim()
+    .toLowerCase();
 
   if (deliveryId) {
     const { data: existingEvent } = await supabase
@@ -131,6 +155,17 @@ Deno.serve(async (req) => {
     if (existingEvent) {
       return Response.json({ ok: true, idempotent: true });
     }
+  }
+
+  const informationalEvents = new Set([
+    'payment.started',
+    'settlement.pending',
+    'settlement.available',
+    'settlement.completed',
+    'withdrawal.paid',
+  ]);
+  if (informationalEvents.has(eventType)) {
+    return Response.json({ ok: true, ignored: true, event: eventType });
   }
 
   const safeRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');

@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Disc3,
   Download,
   Edit3,
@@ -105,6 +107,7 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
+  const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
   const [retryingOrderId, setRetryingOrderId] = useState<string | null>(null);
 
   // Settings form state
@@ -1023,20 +1026,57 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                 </button>
               </div>
 
-              <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-200">
+              <div
+                className={`mt-4 rounded-lg border p-4 text-xs leading-relaxed ${
+                  diagnostics?.webhookReachable
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                    : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                }`}
+              >
                 <div className="flex items-start gap-2">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                  <div>
-                    <p className="font-semibold">JJuma Webhook Hostname Fix Required</p>
+                  {diagnostics?.webhookReachable ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : (
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold">
+                      {diagnostics?.webhookReachable
+                        ? 'Live JJuma Webhook Endpoint Verified'
+                        : 'JJuma Webhook Destination Setup'}
+                    </p>
                     <p className="mt-1 text-zinc-300">
-                      The previous JJuma webhook destination contained an extra <code>k</code> (
-                      <code>uohlrkrrkykqzzudsejmd</code>), causing{' '}
-                      <code>[Errno -2] Name or service not known</code>. Update your JJuma webhook
-                      destination to the exact live endpoint:
+                      Ensure your JJuma Pay Dashboard webhook points to the exact project ref{' '}
+                      <code>{SUPABASE_PROJECT_REF}</code> (without any extra <code>k</code>) and
+                      ends with <code>/jjuma-webhook</code>:
                     </p>
-                    <p className="mt-2 font-mono text-blue-300 break-all">
-                      https://{SUPABASE_PROJECT_REF}.supabase.co/functions/v1/jjuma-webhook
-                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <code className="rounded bg-[#0B0C10] px-2.5 py-1.5 font-mono text-[11px] text-blue-300 break-all border border-[#232734]">
+                        https://{SUPABASE_PROJECT_REF}.supabase.co/functions/v1/jjuma-webhook
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const endpoint = `https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/jjuma-webhook`;
+                          void navigator.clipboard?.writeText(endpoint);
+                          setCopiedWebhookUrl(true);
+                          window.setTimeout(() => setCopiedWebhookUrl(false), 2000);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A2F3F] bg-[#171922] px-3 py-1.5 text-[11px] font-semibold text-zinc-100 hover:border-blue-500/50 cursor-pointer"
+                      >
+                        {copiedWebhookUrl ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>Copy Full URL</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

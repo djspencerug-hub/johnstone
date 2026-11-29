@@ -7,6 +7,8 @@ export interface SavedCheckoutOrder {
   amount_formatted?: string;
   status?: string;
   created_at: number;
+  opened_gateway_at?: number;
+  auto_downloaded_at?: number;
 }
 
 const STORAGE_KEY = 'oms_pending_checkout_v1';
@@ -52,10 +54,23 @@ export function loadPendingOrder(): SavedCheckoutOrder | null {
         typeof parsed.amount_formatted === 'string' ? parsed.amount_formatted : undefined,
       status: typeof parsed.status === 'string' ? parsed.status : 'pending',
       created_at: parsed.created_at,
+      opened_gateway_at:
+        typeof parsed.opened_gateway_at === 'number' ? parsed.opened_gateway_at : undefined,
+      auto_downloaded_at:
+        typeof parsed.auto_downloaded_at === 'number' ? parsed.auto_downloaded_at : undefined,
     };
   } catch {
     return null;
   }
+}
+
+export function updatePendingOrder(patch: Partial<SavedCheckoutOrder>): void {
+  const existing = loadPendingOrder();
+  if (!existing) return;
+  savePendingOrder({
+    ...existing,
+    ...patch,
+  });
 }
 
 export function updatePendingOrderStatus(orderRef: string, status: string): void {
