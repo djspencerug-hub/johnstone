@@ -17,6 +17,7 @@ function resolveRouteFromLocation(): SectionSlug {
   if (typeof window === 'undefined') return 'home';
   const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
   const hash = window.location.hash.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
 
   if (path === '/dj-drops' || hash === '#dj-drops') return 'dj-drops';
   if (path === '/music-library' || hash === '#music-library') return 'music-library';
@@ -24,6 +25,18 @@ function resolveRouteFromLocation(): SectionSlug {
   if (path === '/order-status') return 'order-status';
   if (path === '/support' || hash === '#contact') return 'support';
   if (path === '/admin' || path === '/admin.html') return 'admin';
+
+  if (
+    path === '/' &&
+    (params.has('ref') ||
+      params.has('order_reference') ||
+      params.has('transaction_id') ||
+      params.has('tx_ref') ||
+      params.has('reference'))
+  ) {
+    return 'order-status';
+  }
+
   return 'home';
 }
 

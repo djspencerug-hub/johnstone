@@ -143,6 +143,21 @@ function parsePriceServer(rawPrice?: string | null, usdFallback?: string | null)
   };
 }
 
+function escapeIlikeExact(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+function isConfirmedPaidStatus(rawStatus: unknown): boolean {
+  const normalized = String(rawStatus || '').trim().toLowerCase();
+  return (
+    normalized === 'paid' ||
+    normalized === 'completed' ||
+    normalized === 'successful' ||
+    normalized === 'succeeded' ||
+    normalized === 'confirmed'
+  );
+}
+
 function signDownloadToken(orderRef: string, email: string, ttlSeconds = 900): string {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
   const payload = Buffer.from(
@@ -179,7 +194,7 @@ function verifyDownloadToken(
       email?: string;
       exp?: number;
     };
-    if (decoded.ref !== expectedRef) {
+    if (!decoded.ref || decoded.ref.toLowerCase() !== expectedRef.toLowerCase()) {
       return { valid: false, reason: 'Download token does not match this order.' };
     }
     if (!decoded.exp || Math.floor(Date.now() / 1000) > decoded.exp) {
@@ -398,7 +413,7 @@ async function startServer() {
         return;
       }
 
-      const eventType = String(payload.event || payload.type || '');
+      const eventType = String(payload.event || payload.type || '').trim().toLowerCase();
       if (eventType === 'webhook.test') {
         await adminSupabase
           .from('payment_events')
@@ -414,10 +429,24 @@ async function startServer() {
       }
 
       const dataObj = (payload.data as Record<string, unknown> | undefined) || payload;
-      const txId = String(dataObj.transaction_id || '');
-      const orderRef = String(dataObj.order_reference || '');
-      const amount = Number(dataObj.amount ?? 0);
-      const currency = String(dataObj.currency || 'UGX').toUpperCase();
+      const txId = String(
+        dataObj.transaction_id || dataObj.tx_id || dataObj.id || '',
+      ).trim();
+      const orderRef = String(
+        dataObj.order_reference ||
+          dataObj.reference ||
+          dataObj.tx_ref ||
+          dataObj.merchant_reference ||
+          '',
+      ).trim();
+      const webhookEmail = String(
+        dataObj.customer_email || dataObj.payer_email || dataObj.email || '',
+      )
+        .trim()
+        .toLowerCase();
+      const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? 0);
+      const currency = String(dataObj.currency || 'UGX').trim().toUpperCase();
+      const payloadStatus = String(dataObj.status || payload.status || '').trim().toLowerCase();
 
       if (deliveryId) {
         const { data: existingEv } = await adminSupabase
@@ -431,30 +460,102 @@ async function startServer() {
         }
       }
 
+      const safeRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeTx = txId.replace(/[^a-zA-Z0-9_.:-]/g, '');
       const orFilters: string[] = [];
-      if (orderRef) orFilters.push(`order_reference.eq.${orderRef}`);
-      if (txId) orFilters.push(`jjuma_transaction_id.eq.${txId}`);
-      if (orFilters.length === 0) {
-        res.status(400).json({ error: 'Missing order_reference and transaction_id.' });
-        return;
+      if (safeRef) {
+        orFilters.push(`order_reference.ilike.${escapeIlikeExact(safeRef)}`);
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
+          orFilters.push(`id.eq.${safeRef}`);
+        }
+      }
+      if (safeTx) {
+        orFilters.push(`jjuma_transaction_id.ilike.${escapeIlikeExact(safeTx)}`);
       }
 
-      const { data: order } = await adminSupabase
-        .from('payment_orders')
-        .select('*')
-        .or(orFilters.join(','))
-        .maybeSingle();
+      let order: Record<string, unknown> | null = null;
+      if (orFilters.length > 0) {
+        const resByRef = await adminSupabase
+          .from('payment_orders')
+          .select('*')
+          .or(orFilters.join(','))
+          .limit(1);
+        if (!resByRef.error && resByRef.data && resByRef.data.length > 0) {
+          order = resByRef.data[0] as Record<string, unknown>;
+        } else if (resByRef.error && /order_reference/i.test(resByRef.error.message)) {
+          const fbFilters: string[] = [];
+          if (safeTx) fbFilters.push(`jjuma_transaction_id.ilike.${escapeIlikeExact(safeTx)}`);
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
+            fbFilters.push(`id.eq.${safeRef}`);
+          }
+          if (fbFilters.length > 0) {
+            const fbRes = await adminSupabase
+              .from('payment_orders')
+              .select('*')
+              .or(fbFilters.join(','))
+              .limit(1);
+            if (!fbRes.error && fbRes.data && fbRes.data.length > 0) {
+              order = fbRes.data[0] as Record<string, unknown>;
+            }
+          }
+        }
+      }
+
+      // Fallback for verified webhooks from static pay.jjuma.com/pay/* links without custom order_reference
+      if (!order && webhookEmail && amount > 0) {
+        const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { data: candidates } = await adminSupabase
+          .from('payment_orders')
+          .select('*')
+          .ilike('customer_email', escapeIlikeExact(webhookEmail))
+          .eq('status', 'pending')
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: false })
+          .limit(5);
+        if (candidates && candidates.length > 0) {
+          const matched = candidates.find(
+            (c) =>
+              Math.abs(Number(c.amount || 0) - amount) <= 0.01 &&
+              String(c.currency || 'UGX').trim().toUpperCase() === currency,
+          );
+          if (matched) {
+            order = matched as Record<string, unknown>;
+          }
+        }
+      }
 
       if (!order) {
+        if (!orderRef && !txId && !webhookEmail) {
+          res.status(400).json({ error: 'Missing order_reference, transaction_id, and email.' });
+          return;
+        }
         res.status(404).json({ error: 'Matching order not found.' });
         return;
       }
 
+      const paidEventNames = new Set([
+        'payment.completed',
+        'payment.successful',
+        'payment.paid',
+        'payment.succeeded',
+        'charge.completed',
+        'transaction.completed',
+        'transaction.successful',
+        'order.paid',
+      ]);
+      const isPaidEvent =
+        paidEventNames.has(eventType) ||
+        ((eventType === 'payment.updated' ||
+          eventType === 'charge.updated' ||
+          eventType === 'transaction.updated' ||
+          !eventType) &&
+          isConfirmedPaidStatus(payloadStatus));
+
       let nextStatus = String(order.status || 'pending');
-      if (eventType === 'payment.completed' || eventType === 'payment.successful') {
+      if (isPaidEvent) {
         if (
-          Number(order.amount) !== amount ||
-          String(order.currency || 'UGX').toUpperCase() !== currency
+          Math.abs(Number(order.amount || 0) - amount) > 0.01 ||
+          String(order.currency || 'UGX').trim().toUpperCase() !== currency
         ) {
           await adminSupabase
             .from('payment_events')
@@ -462,7 +563,7 @@ async function startServer() {
               delivery_id: deliveryId,
               order_id: order.id,
               jjuma_transaction_id: txId || null,
-              event_type: eventType,
+              event_type: eventType || 'payment.completed',
               processing_status: 'amount_mismatch',
               diagnostic_info: `Expected ${order.currency} ${order.amount}, received ${currency} ${amount}`,
             })
@@ -471,10 +572,15 @@ async function startServer() {
           return;
         }
         nextStatus = 'paid';
-      } else if (eventType === 'payment.failed') {
-        if (nextStatus !== 'paid') nextStatus = 'failed';
-      } else if (eventType === 'payment.cancelled') {
-        if (nextStatus !== 'paid') nextStatus = 'cancelled';
+      } else if (eventType === 'payment.failed' || payloadStatus === 'failed') {
+        if (!isConfirmedPaidStatus(nextStatus)) nextStatus = 'failed';
+      } else if (
+        eventType === 'payment.cancelled' ||
+        eventType === 'payment.canceled' ||
+        payloadStatus === 'cancelled' ||
+        payloadStatus === 'canceled'
+      ) {
+        if (!isConfirmedPaidStatus(nextStatus)) nextStatus = 'cancelled';
       } else {
         res.status(400).json({ error: `Unsupported event type: ${eventType}` });
         return;
@@ -485,7 +591,7 @@ async function startServer() {
           ? 'unlocked_on_site'
           : String(order.delivery_status || 'pending');
 
-      await adminSupabase
+      const updateRes = await adminSupabase
         .from('payment_orders')
         .update({
           status: nextStatus,
@@ -495,13 +601,23 @@ async function startServer() {
         })
         .eq('id', order.id);
 
+      if (updateRes.error && /column|delivery_status|updated_at/i.test(updateRes.error.message)) {
+        await adminSupabase
+          .from('payment_orders')
+          .update({
+            status: nextStatus,
+            jjuma_transaction_id: txId || order.jjuma_transaction_id,
+          })
+          .eq('id', order.id);
+      }
+
       await adminSupabase
         .from('payment_events')
         .insert({
           delivery_id: deliveryId,
           order_id: order.id,
           jjuma_transaction_id: txId || null,
-          event_type: eventType,
+          event_type: eventType || 'payment.completed',
           processing_status: `processed_${nextStatus}`,
           diagnostic_info: `Order ${order.order_reference || order.id} set to ${nextStatus}`,
         })
@@ -819,6 +935,60 @@ async function startServer() {
       }
 
       const generatedRef = `OMS-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const normalizedEmail = customerEmail.trim().toLowerCase();
+      const requestOrigin =
+        process.env.APP_URL || `${req.protocol}://${req.get('host') || 'onespencer.com.de'}`;
+
+      const insertTrackedOrder = async (): Promise<string> => {
+        if (!adminSupabase) return generatedRef;
+        const fullInsert = {
+          order_reference: generatedRef,
+          pack_id: pack!.id,
+          product_name: pack!.name,
+          customer_name: customerName.trim(),
+          customer_email: normalizedEmail,
+          customer_phone: customerPhone.trim(),
+          amount: price.amount,
+          currency: price.currency,
+          status: 'pending',
+          delivery_status: 'pending',
+        };
+        const firstTry = await adminSupabase
+          .from('payment_orders')
+          .insert(fullInsert)
+          .select('id, order_reference')
+          .maybeSingle();
+
+        if (!firstTry.error && firstTry.data) {
+          return String(firstTry.data.order_reference || firstTry.data.id || generatedRef);
+        }
+
+        if (
+          firstTry.error &&
+          (firstTry.error.code === 'PGRST204' ||
+            /order_reference|delivery_status|column/i.test(firstTry.error.message))
+        ) {
+          const coreInsert = {
+            pack_id: pack!.id,
+            product_name: pack!.name,
+            customer_name: customerName.trim(),
+            customer_email: normalizedEmail,
+            customer_phone: customerPhone.trim(),
+            amount: price.amount,
+            currency: price.currency,
+            status: 'pending',
+          };
+          const retry = await adminSupabase
+            .from('payment_orders')
+            .insert(coreInsert)
+            .select('id')
+            .maybeSingle();
+          if (!retry.error && retry.data?.id) {
+            return String(retry.data.id);
+          }
+        }
+        return generatedRef;
+      };
 
       if (price.currency === 'UGX') {
         try {
@@ -832,8 +1002,9 @@ async function startServer() {
             body: JSON.stringify({
               pack_id: pack.id,
               customer_name: customerName.trim(),
-              customer_email: customerEmail.trim(),
+              customer_email: normalizedEmail,
               customer_phone: customerPhone.trim(),
+              return_url: `${requestOrigin.replace(/\/+$/, '')}/order-status`,
             }),
           });
 
@@ -851,7 +1022,7 @@ async function startServer() {
               success: true,
               mode: 'jjuma_session',
               payment_url: fnBody.payment_url,
-              order_reference: fnBody.order_reference || fnBody.order_id,
+              order_reference: fnBody.order_reference || fnBody.order_id || generatedRef,
               status: 'pending',
             });
             return;
@@ -861,24 +1032,12 @@ async function startServer() {
             typeof pack.order_link === 'string' ? pack.order_link : '',
           );
           if (fallbackLink && adminSupabase) {
-            await adminSupabase.from('payment_orders').insert({
-              order_reference: generatedRef,
-              pack_id: pack.id,
-              product_name: pack.name,
-              customer_name: customerName.trim(),
-              customer_email: customerEmail.trim().toLowerCase(),
-              customer_phone: customerPhone.trim(),
-              amount: price.amount,
-              currency: price.currency,
-              status: 'pending',
-              delivery_status: 'pending',
-            });
-
+            const createdRef = await insertTrackedOrder();
             res.json({
               success: true,
               mode: 'payment_link',
               payment_url: fallbackLink,
-              order_reference: generatedRef,
+              order_reference: createdRef,
               status: 'pending',
             });
             return;
@@ -914,24 +1073,12 @@ async function startServer() {
           return;
         }
 
-        await adminSupabase.from('payment_orders').insert({
-          order_reference: generatedRef,
-          pack_id: pack.id,
-          product_name: pack.name,
-          customer_name: customerName.trim(),
-          customer_email: customerEmail.trim().toLowerCase(),
-          customer_phone: customerPhone.trim(),
-          amount: price.amount,
-          currency: price.currency,
-          status: 'pending',
-          delivery_status: 'pending',
-        });
-
+        const createdRef = await insertTrackedOrder();
         res.json({
           success: true,
           mode: 'payment_link',
           payment_url: directLink,
-          order_reference: generatedRef,
+          order_reference: createdRef,
           status: 'pending',
         });
         return;
@@ -951,7 +1098,14 @@ async function startServer() {
 
   // Secure Customer Order Verification
   app.get('/api/orders/lookup', async (req: Request, res: Response) => {
-    const ref = String(req.query.ref || '').trim();
+    const ref = String(
+      req.query.ref ||
+        req.query.order_reference ||
+        req.query.transaction_id ||
+        req.query.tx_ref ||
+        req.query.reference ||
+        '',
+    ).trim();
     const email = String(req.query.email || '').trim().toLowerCase();
 
     if (!ref || !email) {
@@ -969,32 +1123,46 @@ async function startServer() {
     }
 
     try {
-      const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, '');
-      const orParts = [`order_reference.eq.${safeRef}`, `jjuma_transaction_id.eq.${safeRef}`];
+      const safeRef = ref.replace(/[^a-zA-Z0-9_.:-]/g, '');
+      const escapedRef = escapeIlikeExact(safeRef);
+      const escapedEmail = escapeIlikeExact(email);
+      const orParts: string[] = [];
+      if (escapedRef) {
+        orParts.push(`order_reference.ilike.${escapedRef}`);
+        orParts.push(`jjuma_transaction_id.ilike.${escapedRef}`);
+      }
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
         orParts.push(`id.eq.${safeRef}`);
+      }
+
+      if (orParts.length === 0) {
+        res.status(400).json({ found: false, error: 'Invalid order reference format.' });
+        return;
       }
 
       let { data: orders, error } = await adminSupabase
         .from('payment_orders')
         .select('*')
-        .ilike('customer_email', email)
+        .ilike('customer_email', escapedEmail)
         .or(orParts.join(','))
         .limit(1);
 
       if (error && /order_reference/i.test(error.message)) {
-        const fallbackParts = [`jjuma_transaction_id.eq.${safeRef}`];
+        const fallbackParts: string[] = [];
+        if (escapedRef) fallbackParts.push(`jjuma_transaction_id.ilike.${escapedRef}`);
         if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
           fallbackParts.push(`id.eq.${safeRef}`);
         }
-        const retry = await adminSupabase
-          .from('payment_orders')
-          .select('*')
-          .ilike('customer_email', email)
-          .or(fallbackParts.join(','))
-          .limit(1);
-        orders = retry.data;
-        error = retry.error;
+        if (fallbackParts.length > 0) {
+          const retry = await adminSupabase
+            .from('payment_orders')
+            .select('*')
+            .ilike('customer_email', escapedEmail)
+            .or(fallbackParts.join(','))
+            .limit(1);
+          orders = retry.data;
+          error = retry.error;
+        }
       }
 
       if (error || !orders || orders.length === 0) {
@@ -1004,10 +1172,11 @@ async function startServer() {
 
       const order = orders[0] as Record<string, unknown>;
       const resolvedRef = String(order.order_reference || order.jjuma_transaction_id || order.id);
-      const isPaid = order.status === 'paid';
+      const isPaid = isConfirmedPaidStatus(order.status);
 
       let authorizedDownloadEndpoint: string | null = null;
       let deliveryInstructions: string | null = null;
+      let hasDownloadFile = false;
 
       if (isPaid) {
         const dlToken = signDownloadToken(resolvedRef, email, 900);
@@ -1016,11 +1185,18 @@ async function startServer() {
         if (order.pack_id) {
           const { data: product } = await adminSupabase
             .from('music_packs')
-            .select('delivery_instructions')
+            .select('*')
             .eq('id', order.pack_id)
-            .single();
-          if (product && typeof product.delivery_instructions === 'string') {
-            deliveryInstructions = product.delivery_instructions;
+            .maybeSingle();
+          if (product) {
+            const pRec = product as Record<string, unknown>;
+            if (typeof pRec.delivery_instructions === 'string') {
+              deliveryInstructions = pRec.delivery_instructions;
+            }
+            hasDownloadFile = Boolean(
+              (typeof pRec.download_path === 'string' && pRec.download_path.trim()) ||
+                (typeof pRec.drive === 'string' && sanitizeHttpUrl(pRec.drive)),
+            );
           }
         }
       }
@@ -1032,9 +1208,12 @@ async function startServer() {
           product_name: order.product_name || 'Digital Purchase',
           amount: order.amount || 0,
           currency: order.currency || 'UGX',
-          status: order.status || 'pending',
+          status: isPaid ? 'paid' : String(order.status || 'pending').toLowerCase(),
           download_locked: !isPaid,
-          delivery_status: order.delivery_status || 'pending',
+          has_download_file: hasDownloadFile,
+          delivery_status: isPaid
+            ? String(order.delivery_status || 'unlocked_on_site')
+            : String(order.delivery_status || 'pending'),
           download_url: authorizedDownloadEndpoint,
           delivery_instructions: isPaid ? deliveryInstructions : null,
           created_at: order.created_at,
@@ -1071,35 +1250,46 @@ async function startServer() {
       return;
     }
 
-    const safeOrderRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');
-    const dlOrParts = [
-      `order_reference.eq.${safeOrderRef}`,
-      `jjuma_transaction_id.eq.${safeOrderRef}`,
-    ];
+    const safeOrderRef = orderRef.replace(/[^a-zA-Z0-9_.:-]/g, '');
+    const escapedOrderRef = escapeIlikeExact(safeOrderRef);
+    const escapedVerifiedEmail = escapeIlikeExact(verifiedEmail);
+    const dlOrParts: string[] = [];
+    if (escapedOrderRef) {
+      dlOrParts.push(`order_reference.ilike.${escapedOrderRef}`);
+      dlOrParts.push(`jjuma_transaction_id.ilike.${escapedOrderRef}`);
+    }
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeOrderRef)) {
       dlOrParts.push(`id.eq.${safeOrderRef}`);
+    }
+
+    if (dlOrParts.length === 0) {
+      res.status(400).json({ error: 'Invalid order reference.' });
+      return;
     }
 
     let { data: orders, error } = await adminSupabase
       .from('payment_orders')
       .select('*')
-      .ilike('customer_email', verifiedEmail)
+      .ilike('customer_email', escapedVerifiedEmail)
       .or(dlOrParts.join(','))
       .limit(1);
 
     if (error && /order_reference/i.test(error.message)) {
-      const fallbackParts = [`jjuma_transaction_id.eq.${safeOrderRef}`];
+      const fallbackParts: string[] = [];
+      if (escapedOrderRef) fallbackParts.push(`jjuma_transaction_id.ilike.${escapedOrderRef}`);
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeOrderRef)) {
         fallbackParts.push(`id.eq.${safeOrderRef}`);
       }
-      const retry = await adminSupabase
-        .from('payment_orders')
-        .select('*')
-        .ilike('customer_email', verifiedEmail)
-        .or(fallbackParts.join(','))
-        .limit(1);
-      orders = retry.data;
-      error = retry.error;
+      if (fallbackParts.length > 0) {
+        const retry = await adminSupabase
+          .from('payment_orders')
+          .select('*')
+          .ilike('customer_email', escapedVerifiedEmail)
+          .or(fallbackParts.join(','))
+          .limit(1);
+        orders = retry.data;
+        error = retry.error;
+      }
     }
 
     if (error || !orders || orders.length === 0) {
@@ -1108,7 +1298,7 @@ async function startServer() {
     }
 
     const order = orders[0] as Record<string, unknown>;
-    if (order.status !== 'paid') {
+    if (!isConfirmedPaidStatus(order.status)) {
       res.status(403).json({
         error: `Download locked. Current order status is "${order.status}".`,
       });
@@ -1427,7 +1617,7 @@ async function startServer() {
       return;
     }
 
-    if (order.status !== 'paid') {
+    if (!isConfirmedPaidStatus(order.status)) {
       res.status(400).json({ error: 'Only verified paid orders can generate download links.' });
       return;
     }

@@ -20,6 +20,21 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
+function escapeIlikeExact(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+function isConfirmedPaidStatus(rawStatus: unknown): boolean {
+  const normalized = String(rawStatus || '').trim().toLowerCase();
+  return (
+    normalized === 'paid' ||
+    normalized === 'completed' ||
+    normalized === 'successful' ||
+    normalized === 'succeeded' ||
+    normalized === 'confirmed'
+  );
+}
+
 async function computeHmacHex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -37,7 +52,6 @@ async function computeHmacHex(secret: string, message: string): Promise<string> 
 function parseTimestampMs(rawTs: string): number | null {
   const num = Number(rawTs);
   if (!Number.isFinite(num) || num <= 0) return null;
-  // Support both Unix seconds (10 digits) and milliseconds (13 digits)
   return num < 1e12 ? num * 1000 : num;
 }
 
@@ -50,7 +64,6 @@ Deno.serve(async (req) => {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }
 
-  // Read raw body exactly once
   const rawBody = await req.text();
   const timestampHeader = req.headers.get('x-jjuma-timestamp') || '';
   const signatureHeader = (req.headers.get('x-jjuma-signature') || '').replace(/^sha256=/i, '').toLowerCase();
@@ -64,7 +77,6 @@ Deno.serve(async (req) => {
     return Response.json({ error: 'Webhook signing secret not configured' }, { status: 500 });
   }
 
-  // Validate timestamp independently
   const tsMs = parseTimestampMs(timestampHeader);
   const ageMs = tsMs ? Math.abs(Date.now() - tsMs) : Infinity;
   if (!tsMs || ageMs > MAX_AGE_MS) {
@@ -72,7 +84,6 @@ Deno.serve(async (req) => {
     return Response.json({ error: 'Webhook timestamp invalid or outside allowed window', ageMs }, { status: 401 });
   }
 
-  // Verify HMAC-SHA256 over `${timestamp}.${rawBody}`
   const expectedSig = await computeHmacHex(JJUMA_WEBHOOK_SECRET, `${timestampHeader}.${rawBody}`);
   if (!timingSafeEqualHex(expectedSig, signatureHeader)) {
     console.warn('jjuma-webhook signature mismatch');
@@ -80,7 +91,7 @@ Deno.serve(async (req) => {
   }
 
   const payload = JSON.parse(rawBody);
-  const eventType = String(payload.event || payload.type || '');
+  const eventType = String(payload.event || payload.type || '').trim().toLowerCase();
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
   if (eventType === 'webhook.test') {
@@ -93,12 +104,24 @@ Deno.serve(async (req) => {
     return Response.json({ ok: true, event: 'webhook.test' });
   }
 
-  const txId = String(payload.data?.transaction_id || payload.transaction_id || '');
-  const orderRef = String(payload.data?.order_reference || payload.order_reference || '');
-  const amount = Number(payload.data?.amount ?? payload.amount ?? 0);
-  const currency = String(payload.data?.currency || payload.currency || 'UGX').toUpperCase();
+  const dataObj = (payload.data as Record<string, unknown> | undefined) || payload;
+  const txId = String(dataObj.transaction_id || dataObj.tx_id || dataObj.id || '').trim();
+  const orderRef = String(
+    dataObj.order_reference ||
+      dataObj.reference ||
+      dataObj.tx_ref ||
+      dataObj.merchant_reference ||
+      '',
+  ).trim();
+  const webhookEmail = String(
+    dataObj.customer_email || dataObj.payer_email || dataObj.email || '',
+  )
+    .trim()
+    .toLowerCase();
+  const amount = Number(dataObj.amount ?? dataObj.amount_paid ?? dataObj.total ?? 0);
+  const currency = String(dataObj.currency || 'UGX').trim().toUpperCase();
+  const payloadStatus = String(dataObj.status || payload.status || '').trim().toLowerCase();
 
-  // Idempotency check
   if (deliveryId) {
     const { data: existingEvent } = await supabase
       .from('payment_events')
@@ -110,45 +133,111 @@ Deno.serve(async (req) => {
     }
   }
 
-  // Find matching order
-  const { data: order } = await supabase
-    .from('payment_orders')
-    .select('*')
-    .or(`order_reference.eq.${orderRef},jjuma_transaction_id.eq.${txId}`)
-    .maybeSingle();
+  const safeRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeTx = txId.replace(/[^a-zA-Z0-9_.:-]/g, '');
+  const orFilters: string[] = [];
+  if (safeRef) {
+    orFilters.push(`order_reference.ilike.${escapeIlikeExact(safeRef)}`);
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
+      orFilters.push(`id.eq.${safeRef}`);
+    }
+  }
+  if (safeTx) {
+    orFilters.push(`jjuma_transaction_id.ilike.${escapeIlikeExact(safeTx)}`);
+  }
+
+  let order: Record<string, unknown> | null = null;
+  if (orFilters.length > 0) {
+    const { data: foundByRef } = await supabase
+      .from('payment_orders')
+      .select('*')
+      .or(orFilters.join(','))
+      .limit(1);
+    if (foundByRef && foundByRef.length > 0) {
+      order = foundByRef[0] as Record<string, unknown>;
+    }
+  }
+
+  if (!order && webhookEmail && amount > 0) {
+    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { data: candidates } = await supabase
+      .from('payment_orders')
+      .select('*')
+      .ilike('customer_email', escapeIlikeExact(webhookEmail))
+      .eq('status', 'pending')
+      .gte('created_at', sinceIso)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (candidates && candidates.length > 0) {
+      const matched = candidates.find(
+        (c) =>
+          Math.abs(Number(c.amount || 0) - amount) <= 0.01 &&
+          String(c.currency || 'UGX').trim().toUpperCase() === currency,
+      );
+      if (matched) {
+        order = matched as Record<string, unknown>;
+      }
+    }
+  }
 
   if (!order) {
     await supabase.from('payment_events').insert({
       delivery_id: deliveryId,
       jjuma_transaction_id: txId || null,
-      event_type: eventType,
+      event_type: eventType || 'unknown',
       processing_status: 'order_not_found',
-      diagnostic_info: `No order found for ref=${orderRef} tx=${txId}`,
+      diagnostic_info: `No order found for ref=${orderRef} tx=${txId} email=${webhookEmail}`,
     });
     return Response.json({ error: 'Order not found' }, { status: 404 });
   }
 
-  let nextStatus = order.status;
-  if (eventType === 'payment.completed' || eventType === 'payment.successful') {
-    if (Number(order.amount) !== amount || String(order.currency).toUpperCase() !== currency) {
+  const paidEventNames = new Set([
+    'payment.completed',
+    'payment.successful',
+    'payment.paid',
+    'payment.succeeded',
+    'charge.completed',
+    'transaction.completed',
+    'transaction.successful',
+    'order.paid',
+  ]);
+  const isPaidEvent =
+    paidEventNames.has(eventType) ||
+    ((eventType === 'payment.updated' ||
+      eventType === 'charge.updated' ||
+      eventType === 'transaction.updated' ||
+      !eventType) &&
+      isConfirmedPaidStatus(payloadStatus));
+
+  let nextStatus = String(order.status || 'pending');
+  if (isPaidEvent) {
+    if (
+      Math.abs(Number(order.amount || 0) - amount) > 0.01 ||
+      String(order.currency || 'UGX').trim().toUpperCase() !== currency
+    ) {
       await supabase.from('payment_events').insert({
         delivery_id: deliveryId,
         order_id: order.id,
         jjuma_transaction_id: txId || null,
-        event_type: eventType,
+        event_type: eventType || 'payment.completed',
         processing_status: 'amount_mismatch',
         diagnostic_info: `Expected ${order.currency} ${order.amount}, got ${currency} ${amount}`,
       });
       return Response.json({ error: 'Amount or currency mismatch' }, { status: 400 });
     }
     nextStatus = 'paid';
-  } else if (eventType === 'payment.failed') {
-    if (order.status !== 'paid') nextStatus = 'failed';
-  } else if (eventType === 'payment.cancelled') {
-    if (order.status !== 'paid') nextStatus = 'cancelled';
+  } else if (eventType === 'payment.failed' || payloadStatus === 'failed') {
+    if (!isConfirmedPaidStatus(nextStatus)) nextStatus = 'failed';
+  } else if (
+    eventType === 'payment.cancelled' ||
+    eventType === 'payment.canceled' ||
+    payloadStatus === 'cancelled' ||
+    payloadStatus === 'canceled'
+  ) {
+    if (!isConfirmedPaidStatus(nextStatus)) nextStatus = 'cancelled';
   }
 
-  const transitionedToPaid = nextStatus === 'paid' && order.status !== 'paid';
+  const transitionedToPaid = nextStatus === 'paid' && !isConfirmedPaidStatus(order.status);
 
   await supabase
     .from('payment_orders')
@@ -166,7 +255,7 @@ Deno.serve(async (req) => {
     delivery_id: deliveryId,
     order_id: order.id,
     jjuma_transaction_id: txId || null,
-    event_type: eventType,
+    event_type: eventType || 'payment.completed',
     processing_status: `processed_${nextStatus}`,
     diagnostic_info: `Order ${order.id} updated to ${nextStatus}`,
   });

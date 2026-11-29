@@ -52,26 +52,55 @@ Deno.serve(async (req) => {
       return Response.json({ success: false, error: 'Invalid authoritative product price' }, { status: 400, headers });
     }
 
-    const orderReference = `OMS-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const generatedRef = `OMS-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const normalizedEmail = String(customer_email).trim().toLowerCase();
+    let finalOrderRef = generatedRef;
 
-    await supabase.from('payment_orders').insert({
-      order_reference: orderReference,
-      pack_id: pack.id,
-      product_name: pack.name,
-      customer_name: String(customer_name).trim(),
-      customer_email: String(customer_email).trim(),
-      customer_phone: String(customer_phone || '').trim(),
-      amount: numericAmount,
-      currency: 'UGX',
-      status: 'pending',
-    });
+    const fullInsert = await supabase
+      .from('payment_orders')
+      .insert({
+        order_reference: generatedRef,
+        pack_id: pack.id,
+        product_name: pack.name,
+        customer_name: String(customer_name).trim(),
+        customer_email: normalizedEmail,
+        customer_phone: String(customer_phone || '').trim(),
+        amount: numericAmount,
+        currency: 'UGX',
+        status: 'pending',
+        delivery_status: 'pending',
+      })
+      .select('id, order_reference')
+      .maybeSingle();
+
+    if (fullInsert.error && /order_reference|delivery_status|column/i.test(fullInsert.error.message)) {
+      const coreInsert = await supabase
+        .from('payment_orders')
+        .insert({
+          pack_id: pack.id,
+          product_name: pack.name,
+          customer_name: String(customer_name).trim(),
+          customer_email: normalizedEmail,
+          customer_phone: String(customer_phone || '').trim(),
+          amount: numericAmount,
+          currency: 'UGX',
+          status: 'pending',
+        })
+        .select('id')
+        .maybeSingle();
+      if (coreInsert.data?.id) {
+        finalOrderRef = String(coreInsert.data.id);
+      }
+    } else if (fullInsert.data) {
+      finalOrderRef = String(fullInsert.data.order_reference || fullInsert.data.id || generatedRef);
+    }
 
     if (pack.order_link) {
       return Response.json(
         {
           success: true,
           payment_url: pack.order_link,
-          order_reference: orderReference,
+          order_reference: finalOrderRef,
           public_key_configured: Boolean(JJUMA_PUBLIC_KEY),
         },
         { headers },

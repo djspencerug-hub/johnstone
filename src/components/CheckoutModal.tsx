@@ -8,10 +8,17 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import {
+  clearPendingOrder,
+  loadPendingOrder,
+  savePendingOrder,
+  updatePendingOrderStatus,
+} from '../lib/pendingOrder';
 import { buildWhatsAppUrl, parsePriceInfo } from '../lib/supabase';
 import type { CheckoutResult, Product } from '../types/store';
 
@@ -44,6 +51,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function normalizePaymentState(rawStatus?: string | null): OrderPaymentState {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'paid' || s === 'completed' || s === 'successful' || s === 'succeeded' || s === 'confirmed') {
+    return 'paid';
+  }
+  if (s === 'failed') return 'failed';
+  if (s === 'cancelled' || s === 'canceled') return 'cancelled';
+  return 'pending';
+}
+
 export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalProps) {
   const { settings } = useStore();
   const [customerName, setCustomerName] = useState('');
@@ -55,6 +72,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
   const [orderLookup, setOrderLookup] = useState<OrderLookupStatus | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [downloadStage, setDownloadStage] = useState<DownloadProgressStage>('locked');
   const [downloadPercent, setDownloadPercent] = useState(0);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
@@ -63,78 +81,158 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
   useEffect(() => {
     setError(null);
-    setResult(null);
-    setOrderLookup(null);
+    setStatusFeedback(null);
     setCheckingStatus(false);
     setDownloadStage('locked');
     setDownloadPercent(0);
     setDownloadedBytes(0);
     setTotalBytes(null);
     setDownloadError(null);
+
+    if (!product?.id) {
+      setResult(null);
+      setOrderLookup(null);
+      return;
+    }
+
+    const saved = loadPendingOrder();
+    if (
+      saved &&
+      saved.product_id === product.id &&
+      saved.order_reference &&
+      saved.email &&
+      saved.payment_url
+    ) {
+      setCustomerEmail(saved.email);
+      setResult({
+        success: true,
+        order_reference: saved.order_reference,
+        payment_url: saved.payment_url,
+        status: normalizePaymentState(saved.status),
+      });
+      setOrderLookup({
+        status: normalizePaymentState(saved.status),
+        downloadLocked: normalizePaymentState(saved.status) !== 'paid',
+        downloadUrl: null,
+        deliveryInstructions: null,
+      });
+    } else {
+      setResult(null);
+      setOrderLookup(null);
+    }
   }, [product?.id]);
 
-  const checkOrderProgress = useCallback(async () => {
-    if (!result?.order_reference || !customerEmail.trim()) return;
-    setCheckingStatus(true);
-    try {
-      const params = new URLSearchParams({
-        ref: result.order_reference,
-        email: customerEmail.trim(),
-      });
-      const res = await fetch(`/api/orders/lookup?${params.toString()}`, {
-        cache: 'no-store',
-      });
-      if (!res.ok) return;
-      const body = (await res.json()) as {
-        found?: boolean;
-        order?: {
-          status?: string;
-          download_locked?: boolean;
-          download_url?: string | null;
-          delivery_instructions?: string | null;
-        };
-      };
-      if (!body.found || !body.order) return;
-
-      const normalizedStatus = (
-        ['paid', 'failed', 'cancelled'].includes(String(body.order.status))
-          ? body.order.status
-          : 'pending'
-      ) as OrderPaymentState;
-      const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
-      const nextLookup: OrderLookupStatus = {
-        status: normalizedStatus,
-        downloadLocked: locked,
-        downloadUrl: body.order.download_url || null,
-        deliveryInstructions: body.order.delivery_instructions || null,
-      };
-      setOrderLookup(nextLookup);
-      if (!locked && nextLookup.downloadUrl) {
-        setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
-      } else {
-        setDownloadStage('locked');
+  const checkOrderProgress = useCallback(
+    async (manual = false) => {
+      if (!result?.order_reference || !customerEmail.trim()) return;
+      if (manual) {
+        setCheckingStatus(true);
+        setStatusFeedback(null);
       }
-    } catch {
-      // keep current state if transient polling error occurs
-    } finally {
-      setCheckingStatus(false);
-    }
-  }, [result?.order_reference, customerEmail]);
+
+      try {
+        const params = new URLSearchParams({
+          ref: result.order_reference,
+          email: customerEmail.trim(),
+        });
+        const res = await fetch(`/api/orders/lookup?${params.toString()}`, {
+          cache: 'no-store',
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          found?: boolean;
+          error?: string;
+          order?: {
+            status?: string;
+            download_locked?: boolean;
+            download_url?: string | null;
+            delivery_instructions?: string | null;
+          };
+        };
+
+        if (!res.ok) {
+          if (manual) {
+            setStatusFeedback(body.error || 'Unable to verify payment status right now.');
+          }
+          return;
+        }
+
+        if (!body.found || !body.order) {
+          if (manual) {
+            setStatusFeedback(
+              'Waiting for JJuma Pay transaction sync. Keep this tab open or click again in a moment.',
+            );
+          }
+          return;
+        }
+
+        const normalizedStatus = normalizePaymentState(body.order.status);
+        const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
+        const nextLookup: OrderLookupStatus = {
+          status: normalizedStatus,
+          downloadLocked: locked,
+          downloadUrl: body.order.download_url || null,
+          deliveryInstructions: body.order.delivery_instructions || null,
+        };
+        setOrderLookup(nextLookup);
+        updatePendingOrderStatus(result.order_reference, normalizedStatus);
+
+        if (!locked && nextLookup.downloadUrl) {
+          setStatusFeedback(null);
+          setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
+        } else {
+          setDownloadStage('locked');
+          if (manual && normalizedStatus === 'pending') {
+            setStatusFeedback(
+              'Payment is still pending confirmation from JJuma Pay. Complete payment in the JJuma tab — your download button unlocks automatically once settled.',
+            );
+          }
+        }
+      } catch {
+        if (manual) {
+          setStatusFeedback('Network hiccup checking payment status. Retrying automatically.');
+        }
+      } finally {
+        if (manual) {
+          setCheckingStatus(false);
+        }
+      }
+    },
+    [result?.order_reference, customerEmail],
+  );
 
   useEffect(() => {
     if (!result?.success || !result.order_reference) return;
-    void checkOrderProgress();
+    void checkOrderProgress(false);
 
-    if (orderLookup?.status && orderLookup.status !== 'pending') {
+    if (orderLookup?.status && orderLookup.status !== 'pending' && orderLookup.downloadUrl) {
       return;
     }
 
     const timer = window.setInterval(() => {
-      void checkOrderProgress();
-    }, 5000);
+      void checkOrderProgress(false);
+    }, 3000);
 
-    return () => window.clearInterval(timer);
-  }, [result?.success, result?.order_reference, orderLookup?.status, checkOrderProgress]);
+    const handleReturnRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void checkOrderProgress(false);
+      }
+    };
+
+    window.addEventListener('focus', handleReturnRefresh);
+    document.addEventListener('visibilitychange', handleReturnRefresh);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', handleReturnRefresh);
+      document.removeEventListener('visibilitychange', handleReturnRefresh);
+    };
+  }, [
+    result?.success,
+    result?.order_reference,
+    orderLookup?.status,
+    orderLookup?.downloadUrl,
+    checkOrderProgress,
+  ]);
 
   if (!product) return null;
 
@@ -143,6 +241,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusFeedback(null);
 
     if (!customerName.trim() || !customerEmail.trim() || !customerPhone.trim()) {
       setError('Please enter your name, email address, and phone number.');
@@ -172,6 +271,19 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         );
       }
 
+      if (data.order_reference) {
+        savePendingOrder({
+          order_reference: data.order_reference,
+          email: customerEmail.trim(),
+          product_id: product.id,
+          product_name: product.name,
+          payment_url: data.payment_url,
+          amount_formatted: priceInfo.formatted,
+          status: 'pending',
+          created_at: Date.now(),
+        });
+      }
+
       setResult(data);
       setOrderLookup({
         status: 'pending',
@@ -189,6 +301,15 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleResetOrder = () => {
+    clearPendingOrder();
+    setResult(null);
+    setOrderLookup(null);
+    setStatusFeedback(null);
+    setDownloadStage('locked');
+    setDownloadError(null);
   };
 
   const handleStartDownload = async () => {
@@ -332,9 +453,9 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
       role="dialog"
       aria-modal="true"
       aria-labelledby="checkout-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm overflow-y-auto"
     >
-      <div className="w-full max-w-md rounded-2xl border border-[#232734] bg-[#111217] p-6 shadow-2xl">
+      <div className="w-full max-w-md rounded-2xl border border-[#232734] bg-[#111217] p-6 shadow-2xl my-auto">
         <div className="flex items-start justify-between gap-4 border-b border-[#232734] pb-4">
           <div>
             <p className="text-xs font-medium text-blue-400">Secure Order Checkout</p>
@@ -389,12 +510,12 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                           : downloadStage === 'error'
                             ? 'Download Error'
                             : isPaidUnlocked
-                              ? 'Payment Verified · Ready to Download'
+                              ? 'Payment Confirmed · Download Unlocked'
                               : currentPaymentStatus === 'failed'
                                 ? 'Payment Failed · Download Locked'
                                 : currentPaymentStatus === 'cancelled'
                                   ? 'Payment Cancelled · Download Locked'
-                                  : 'Pending Payment Verification'}
+                                  : 'Awaiting JJuma Pay Confirmation'}
                   </span>
                 </div>
                 <span className="font-mono-tabular text-xs font-semibold text-zinc-300">
@@ -428,7 +549,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                         : 'text-rose-400'
                   }
                 >
-                  2. Payment {isPaidUnlocked ? 'Verified' : currentPaymentStatus}
+                  2. Payment {isPaidUnlocked ? 'Confirmed' : currentPaymentStatus}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span
@@ -440,7 +561,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                         : 'text-zinc-500'
                   }
                 >
-                  3. {downloadStage === 'completed' ? 'Downloaded' : 'Download'}
+                  3. {downloadStage === 'completed' ? 'Downloaded' : isPaidUnlocked ? 'Unlocked' : 'Locked'}
                 </span>
               </div>
 
@@ -461,10 +582,14 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                 <p className="flex items-start gap-1.5 text-xs leading-relaxed text-zinc-400">
                   <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                   <span>
-                    Digital downloads remain locked until JJuma Pay confirms your payment on the
-                    server. This status updates automatically once settled.
+                    Complete payment in the JJuma Pay tab. This window checks automatically every 3
+                    seconds and unlocks your Download button as soon as JJuma Pay confirms.
                   </span>
                 </p>
+              )}
+
+              {statusFeedback && (
+                <p className="text-xs leading-relaxed text-amber-300/90">{statusFeedback}</p>
               )}
 
               {downloadError && (
@@ -505,7 +630,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
               <>
                 <a
                   href={result.payment_url}
-                  target="_top"
+                  target="_blank"
                   rel="noopener noreferrer"
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
                 >
@@ -515,13 +640,29 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
                 <button
                   type="button"
-                  onClick={() => void checkOrderProgress()}
+                  disabled
+                  aria-disabled="true"
+                  className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-[#232734] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-500 cursor-not-allowed"
+                >
+                  <Lock className="h-3.5 w-3.5 text-amber-400/80" />
+                  <span>
+                    {currentPaymentStatus === 'pending'
+                      ? 'Download Locked — Confirming JJuma Pay...'
+                      : `Download Locked — Payment ${currentPaymentStatus}`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void checkOrderProgress(true)}
                   disabled={checkingStatus}
                   className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#2A2F3F] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-blue-500/50 disabled:opacity-60 cursor-pointer"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
                   <span>
-                    {checkingStatus ? 'Checking payment status...' : 'Refresh Payment & Download Status'}
+                    {checkingStatus
+                      ? 'Verifying JJuma Pay status...'
+                      : 'I Paid on JJuma Pay — Unlock Download'}
                   </span>
                 </button>
               </>
@@ -537,13 +678,23 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={onClose}
-              className="w-full rounded-lg border border-[#232734] px-4 py-2 text-xs font-medium text-zinc-400 hover:bg-[#171922] cursor-pointer"
-            >
-              Close Window
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleResetOrder}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#232734] px-3 py-2 text-xs font-medium text-zinc-400 hover:bg-[#171922] cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Start New Order</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 rounded-lg border border-[#232734] px-3 py-2 text-xs font-medium text-zinc-400 hover:bg-[#171922] cursor-pointer"
+              >
+                Close Window
+              </button>
+            </div>
           </div>
         ) : !priceInfo.hasPrice ? (
           <div className="mt-5 space-y-4">
