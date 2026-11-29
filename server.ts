@@ -1,0 +1,1563 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import dotenv from 'dotenv';
+import { createClient } from '@supabase/supabase-js';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const SUPABASE_PROJECT_REF = 'uohlrkrrykqzzudsejmd';
+const DEFAULT_SUPABASE_URL = `https://${SUPABASE_PROJECT_REF}.supabase.co`;
+const DEFAULT_SUPABASE_ANON_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVvaGxya3JyeWtxenp1ZHNlam1kIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3ODIzNTQsImV4cCI6MjExMDM1ODM1NH0.joVRwj_45xHV5DUtf_tePqstfr0VChyNaoXs7WNttsA';
+
+function resolveSupabaseUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return DEFAULT_SUPABASE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === `${SUPABASE_PROJECT_REF}.supabase.co`
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    // ignore malformed env URL
+  }
+  return DEFAULT_SUPABASE_URL;
+}
+
+function resolveAnonKey(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.startsWith('MY_')) return DEFAULT_SUPABASE_ANON_KEY;
+  if (trimmed.startsWith('sb_publishable_')) return trimmed;
+  const parts = trimmed.split('.');
+  if (parts.length === 3 && trimmed.startsWith('eyJ')) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        role?: string;
+        ref?: string;
+      };
+      if (payload.role === 'anon' && (!payload.ref || payload.ref === SUPABASE_PROJECT_REF)) {
+        return trimmed;
+      }
+    } catch {
+      return DEFAULT_SUPABASE_ANON_KEY;
+    }
+  }
+  return DEFAULT_SUPABASE_ANON_KEY;
+}
+
+const SUPABASE_URL = resolveSupabaseUrl(
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
+);
+const SUPABASE_ANON_KEY = resolveAnonKey(
+  process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY,
+);
+const RAW_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+function isValidServiceRoleKey(key: string): boolean {
+  if (!key || key.startsWith('MY_') || key === 'undefined' || key === 'null') {
+    return false;
+  }
+  if (key.startsWith('sb_secret_')) return true;
+  const parts = key.split('.');
+  if (parts.length === 3 && key.startsWith('eyJ')) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        role?: string;
+        ref?: string;
+      };
+      if (payload.role !== 'service_role') return false;
+      if (payload.ref && payload.ref !== SUPABASE_PROJECT_REF) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+const SUPABASE_SERVICE_ROLE_KEY = isValidServiceRoleKey(RAW_SERVICE_ROLE_KEY)
+  ? RAW_SERVICE_ROLE_KEY
+  : '';
+const JJUMA_WEBHOOK_SECRET = process.env.JJUMA_WEBHOOK_SECRET || '';
+const ADMIN_EMAIL_ALLOWLIST = (process.env.ADMIN_EMAIL || '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+
+const PRIMARY_ASSET_BUCKET = 'oms-assets';
+const FALLBACK_ASSET_BUCKET = 'store-assets';
+const PRIVATE_DOWNLOAD_BUCKET = 'private-downloads';
+
+const DOWNLOAD_TOKEN_SECRET =
+  process.env.DOWNLOAD_TOKEN_SECRET ||
+  process.env.JJUMA_WEBHOOK_SECRET ||
+  crypto.randomBytes(32).toString('hex');
+
+const WEBHOOK_MAX_AGE_MS = 5 * 60 * 1000;
+
+const publicSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const adminSupabase = SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    })
+  : null;
+
+function sanitizeHttpUrl(raw?: string | null): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+
+function parsePriceServer(rawPrice?: string | null, usdFallback?: string | null) {
+  const raw = String(rawPrice || '').trim();
+  const usdRaw = String(usdFallback || '').trim();
+  if (!raw && usdRaw) {
+    const amt = Number(usdRaw.replace(/[^0-9.]/g, ''));
+    return {
+      currency: 'USD' as const,
+      amount: Number.isFinite(amt) && amt > 0 ? amt : null,
+    };
+  }
+  const isUsd = /\$|usd|dollar/i.test(raw);
+  const num = Number(raw.replace(/[^0-9.]/g, ''));
+  return {
+    currency: (isUsd ? 'USD' : 'UGX') as 'USD' | 'UGX',
+    amount: Number.isFinite(num) && num > 0 ? (isUsd ? num : Math.round(num)) : null,
+  };
+}
+
+function signDownloadToken(orderRef: string, email: string, ttlSeconds = 900): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const payload = Buffer.from(
+    JSON.stringify({ ref: orderRef, email: email.toLowerCase(), exp }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', DOWNLOAD_TOKEN_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyDownloadToken(
+  token: string,
+  expectedRef: string,
+): { valid: boolean; email?: string; reason?: string } {
+  const parts = token.split('.');
+  if (parts.length !== 2) return { valid: false, reason: 'Malformed download token.' };
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', DOWNLOAD_TOKEN_SECRET)
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { valid: false, reason: 'Invalid download signature.' };
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      ref?: string;
+      email?: string;
+      exp?: number;
+    };
+    if (decoded.ref !== expectedRef) {
+      return { valid: false, reason: 'Download token does not match this order.' };
+    }
+    if (!decoded.exp || Math.floor(Date.now() / 1000) > decoded.exp) {
+      return {
+        valid: false,
+        reason: 'Download link has expired. Verify your order again for a fresh link.',
+      };
+    }
+    return { valid: true, email: decoded.email };
+  } catch {
+    return { valid: false, reason: 'Corrupted download token.' };
+  }
+}
+
+interface VerifiedAdminContext {
+  status: 200 | 401 | 403;
+  userId?: string;
+  email?: string;
+  token?: string;
+  error?: string;
+}
+
+async function verifyAdminBearer(req: Request): Promise<VerifiedAdminContext> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return { status: 401, error: 'Authentication required.' };
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { status: 401, error: 'Authentication required.' };
+  }
+
+  const { data, error } = await publicSupabase.auth.getUser(token);
+  if (error || !data.user) {
+    return { status: 401, error: 'Invalid or expired session.' };
+  }
+
+  const user = data.user;
+  const userEmail = (user.email || '').toLowerCase();
+
+  // 1. Check authoritative public.admin_users table (using service role or user's own RLS-scoped query)
+  const dbForCheck =
+    adminSupabase ||
+    createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+    });
+
+  const { data: adminRow, error: adminTableErr } = await dbForCheck
+    .from('admin_users')
+    .select('user_id, role')
+    .eq('user_id', user.id)
+    .eq('role', 'admin')
+    .maybeSingle();
+
+  if (!adminTableErr) {
+    if (adminRow) {
+      return { status: 200, userId: user.id, email: user.email || '', token };
+    }
+    // Check if admin_users exists and has other admins -> strictly deny non-listed users
+    if (adminSupabase) {
+      const { count } = await adminSupabase
+        .from('admin_users')
+        .select('user_id', { count: 'exact', head: true });
+      if (typeof count === 'number' && count > 0) {
+        return {
+          status: 403,
+          error: 'Access denied. This account does not have administrator privileges.',
+        };
+      }
+    }
+  }
+
+  // 2. Fallback server-only authorization checks:
+  //    (a) Supabase server-managed app_metadata.role === 'admin' (never user_metadata!)
+  //    (b) Server-side ADMIN_EMAIL allowlist env var
+  const appRole = (user.app_metadata as Record<string, unknown> | undefined)?.role;
+  if (appRole === 'admin') {
+    return { status: 200, userId: user.id, email: user.email || '', token };
+  }
+
+  if (userEmail && ADMIN_EMAIL_ALLOWLIST.includes(userEmail)) {
+    return { status: 200, userId: user.id, email: user.email || '', token };
+  }
+
+  return {
+    status: 403,
+    error:
+      'Access denied. This account is not registered as a store administrator.',
+  };
+}
+
+interface AdminRequest extends Request {
+  admin?: VerifiedAdminContext;
+}
+
+async function requireAdmin(req: AdminRequest, res: Response, next: NextFunction) {
+  const ctx = await verifyAdminBearer(req);
+  if (ctx.status !== 200) {
+    res.status(ctx.status).json({
+      authenticated: ctx.status === 403,
+      authorized: false,
+      error: ctx.error || 'Unauthorized.',
+    });
+    return;
+  }
+  req.admin = ctx;
+  next();
+}
+
+function getPrivilegedAdminClient(req: AdminRequest) {
+  if (adminSupabase) return adminSupabase;
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: `Bearer ${req.admin?.token || ''}` } },
+  });
+}
+
+async function createSignedDownloadForProduct(
+  product: Record<string, unknown>,
+): Promise<string | null> {
+  const downloadPath =
+    typeof product.download_path === 'string' ? product.download_path.trim() : '';
+  if (downloadPath && adminSupabase) {
+    const slashIdx = downloadPath.indexOf('/');
+    const bucket = slashIdx > 0 ? downloadPath.slice(0, slashIdx) : PRIVATE_DOWNLOAD_BUCKET;
+    const objectPath = slashIdx > 0 ? downloadPath.slice(slashIdx + 1) : downloadPath;
+    const { data, error } = await adminSupabase.storage
+      .from(bucket)
+      .createSignedUrl(objectPath, 900);
+    if (!error && data?.signedUrl) {
+      return data.signedUrl;
+    }
+  }
+  const drive = typeof product.drive === 'string' ? sanitizeHttpUrl(product.drive) : '';
+  return drive || null;
+}
+
+function parseTimestampMs(rawTs: string): number | null {
+  const num = Number(rawTs);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num < 1e12 ? num * 1000 : num;
+}
+
+async function startServer() {
+  const app = express();
+
+  // Enforce noindex, nofollow & no-store headers on /admin routes
+  app.use(['/admin', '/admin.html'], (_req: Request, res: Response, next: NextFunction) => {
+    const noStoreHeader = 'no-store, no-cache, must-revalidate';
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', noStoreHeader);
+    const origSetHeader = res.setHeader.bind(res);
+    res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+      if (name.toLowerCase() === 'cache-control') {
+        return origSetHeader(name, noStoreHeader);
+      }
+      return origSetHeader(name, value);
+    }) as typeof res.setHeader;
+    next();
+  });
+
+  // Raw body webhook handler MUST be mounted before express.json()
+  app.post(
+    '/api/webhooks/jjuma',
+    express.raw({ type: 'application/json', limit: '512kb' }),
+    async (req: Request, res: Response) => {
+      if (!JJUMA_WEBHOOK_SECRET) {
+        res.status(503).json({
+          error: 'JJUMA_WEBHOOK_SECRET is not configured on this server.',
+        });
+        return;
+      }
+      if (!adminSupabase) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to process verified webhooks.',
+        });
+        return;
+      }
+
+      const rawBodyBuffer = req.body as Buffer;
+      const rawBody = Buffer.isBuffer(rawBodyBuffer) ? rawBodyBuffer.toString('utf8') : '';
+      const timestampHeader = String(req.headers['x-jjuma-timestamp'] || '');
+      const signatureHeader = String(req.headers['x-jjuma-signature'] || '')
+        .replace(/^sha256=/i, '')
+        .toLowerCase();
+      const deliveryId = String(req.headers['x-jjuma-delivery-id'] || '').trim() || null;
+
+      if (!rawBody || !timestampHeader || !signatureHeader) {
+        res.status(401).json({ error: 'Missing signature, timestamp, or body.' });
+        return;
+      }
+
+      const tsMs = parseTimestampMs(timestampHeader);
+      const ageMs = tsMs ? Math.abs(Date.now() - tsMs) : Infinity;
+      if (!tsMs || ageMs > WEBHOOK_MAX_AGE_MS) {
+        res.status(401).json({ error: 'Webhook timestamp invalid or outside allowed window.', ageMs });
+        return;
+      }
+
+      const expectedHex = crypto
+        .createHmac('sha256', JJUMA_WEBHOOK_SECRET)
+        .update(`${timestampHeader}.${rawBody}`)
+        .digest('hex');
+
+      const sigBuf = Buffer.from(signatureHeader, 'utf8');
+      const expBuf = Buffer.from(expectedHex, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        res.status(401).json({ error: 'Invalid webhook signature.' });
+        return;
+      }
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ error: 'Invalid JSON payload.' });
+        return;
+      }
+
+      const eventType = String(payload.event || payload.type || '');
+      if (eventType === 'webhook.test') {
+        await adminSupabase
+          .from('payment_events')
+          .insert({
+            delivery_id: deliveryId,
+            event_type: eventType,
+            processing_status: 'verified_test',
+            diagnostic_info: 'Test webhook verified successfully.',
+          })
+          .then(() => undefined, () => undefined);
+        res.json({ ok: true, event: 'webhook.test' });
+        return;
+      }
+
+      const dataObj = (payload.data as Record<string, unknown> | undefined) || payload;
+      const txId = String(dataObj.transaction_id || '');
+      const orderRef = String(dataObj.order_reference || '');
+      const amount = Number(dataObj.amount ?? 0);
+      const currency = String(dataObj.currency || 'UGX').toUpperCase();
+
+      if (deliveryId) {
+        const { data: existingEv } = await adminSupabase
+          .from('payment_events')
+          .select('id')
+          .eq('delivery_id', deliveryId)
+          .maybeSingle();
+        if (existingEv) {
+          res.json({ ok: true, idempotent: true });
+          return;
+        }
+      }
+
+      const orFilters: string[] = [];
+      if (orderRef) orFilters.push(`order_reference.eq.${orderRef}`);
+      if (txId) orFilters.push(`jjuma_transaction_id.eq.${txId}`);
+      if (orFilters.length === 0) {
+        res.status(400).json({ error: 'Missing order_reference and transaction_id.' });
+        return;
+      }
+
+      const { data: order } = await adminSupabase
+        .from('payment_orders')
+        .select('*')
+        .or(orFilters.join(','))
+        .maybeSingle();
+
+      if (!order) {
+        res.status(404).json({ error: 'Matching order not found.' });
+        return;
+      }
+
+      let nextStatus = String(order.status || 'pending');
+      if (eventType === 'payment.completed' || eventType === 'payment.successful') {
+        if (
+          Number(order.amount) !== amount ||
+          String(order.currency || 'UGX').toUpperCase() !== currency
+        ) {
+          await adminSupabase
+            .from('payment_events')
+            .insert({
+              delivery_id: deliveryId,
+              order_id: order.id,
+              jjuma_transaction_id: txId || null,
+              event_type: eventType,
+              processing_status: 'amount_mismatch',
+              diagnostic_info: `Expected ${order.currency} ${order.amount}, received ${currency} ${amount}`,
+            })
+            .then(() => undefined, () => undefined);
+          res.status(400).json({ error: 'Amount or currency mismatch.' });
+          return;
+        }
+        nextStatus = 'paid';
+      } else if (eventType === 'payment.failed') {
+        if (nextStatus !== 'paid') nextStatus = 'failed';
+      } else if (eventType === 'payment.cancelled') {
+        if (nextStatus !== 'paid') nextStatus = 'cancelled';
+      } else {
+        res.status(400).json({ error: `Unsupported event type: ${eventType}` });
+        return;
+      }
+
+      const deliveryStatus =
+        nextStatus === 'paid'
+          ? 'unlocked_on_site'
+          : String(order.delivery_status || 'pending');
+
+      await adminSupabase
+        .from('payment_orders')
+        .update({
+          status: nextStatus,
+          jjuma_transaction_id: txId || order.jjuma_transaction_id,
+          delivery_status: deliveryStatus,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', order.id);
+
+      await adminSupabase
+        .from('payment_events')
+        .insert({
+          delivery_id: deliveryId,
+          order_id: order.id,
+          jjuma_transaction_id: txId || null,
+          event_type: eventType,
+          processing_status: `processed_${nextStatus}`,
+          diagnostic_info: `Order ${order.order_reference || order.id} set to ${nextStatus}`,
+        })
+        .then(() => undefined, () => undefined);
+
+      res.json({ ok: true, status: nextStatus, deliveryStatus });
+    },
+  );
+
+  // Admin: Binary File Upload (MUST come before express.json() so raw file buffer is preserved)
+  app.post(
+    '/api/admin/upload',
+    requireAdmin,
+    express.raw({ type: '*/*', limit: '55mb' }),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const kind = String(req.headers['x-upload-kind'] || '');
+        const rawFilename = String(req.headers['x-file-name'] || 'upload.bin');
+        const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
+        const fileBuffer = req.body as Buffer;
+
+        if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
+          res.status(400).json({ error: 'Empty upload payload.' });
+          return;
+        }
+
+        const safeName = path
+          .basename(rawFilename)
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, '-');
+
+        const db = getPrivilegedAdminClient(req);
+
+        if (kind === 'cover') {
+          if (!mimeType.startsWith('image/')) {
+            res.status(400).json({ error: 'Cover artwork must be a JPG, PNG, or WebP image.' });
+            return;
+          }
+          const objectPath = `artwork/${Date.now()}-${safeName}`;
+          let bucket = PRIMARY_ASSET_BUCKET;
+          let up = await db.storage
+            .from(PRIMARY_ASSET_BUCKET)
+            .upload(objectPath, fileBuffer, { upsert: false, contentType: mimeType });
+
+          if (up.error && /bucket/i.test(up.error.message)) {
+            bucket = FALLBACK_ASSET_BUCKET;
+            up = await db.storage
+              .from(FALLBACK_ASSET_BUCKET)
+              .upload(objectPath, fileBuffer, { upsert: false, contentType: mimeType });
+          }
+          if (up.error || !up.data) {
+            res.status(400).json({ error: up.error?.message || 'Cover upload failed.' });
+            return;
+          }
+          const { data: pub } = db.storage.from(bucket).getPublicUrl(up.data.path);
+          res.json({ publicUrl: pub.publicUrl, path: `${bucket}/${up.data.path}` });
+          return;
+        }
+
+        if (kind === 'audio') {
+          if (!mimeType.startsWith('audio/')) {
+            res.status(400).json({ error: 'Audio preview must be an audio file.' });
+            return;
+          }
+          const objectPath = `audio/${Date.now()}-${safeName}`;
+          let bucket = PRIMARY_ASSET_BUCKET;
+          let up = await db.storage
+            .from(PRIMARY_ASSET_BUCKET)
+            .upload(objectPath, fileBuffer, { upsert: false, contentType: mimeType });
+
+          if (up.error && /bucket/i.test(up.error.message)) {
+            bucket = FALLBACK_ASSET_BUCKET;
+            up = await db.storage
+              .from(FALLBACK_ASSET_BUCKET)
+              .upload(objectPath, fileBuffer, { upsert: false, contentType: mimeType });
+          }
+          if (up.error || !up.data) {
+            res.status(400).json({ error: up.error?.message || 'Audio preview upload failed.' });
+            return;
+          }
+          const { data: pub } = db.storage.from(bucket).getPublicUrl(up.data.path);
+          res.json({ publicUrl: pub.publicUrl, path: `${bucket}/${up.data.path}` });
+          return;
+        }
+
+        if (kind === 'download') {
+          const objectPath = `products/${Date.now()}-${safeName}`;
+          const up = await db.storage
+            .from(PRIVATE_DOWNLOAD_BUCKET)
+            .upload(objectPath, fileBuffer, { upsert: false, contentType: mimeType });
+          if (up.error || !up.data) {
+            res.status(400).json({
+              error:
+                up.error?.message ||
+                'Private file upload failed. Ensure private-downloads bucket exists.',
+            });
+            return;
+          }
+          res.json({ storagePath: `${PRIVATE_DOWNLOAD_BUCKET}/${up.data.path}` });
+          return;
+        }
+
+        res.status(400).json({ error: 'Invalid upload kind.' });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Upload failed.',
+        });
+      }
+    },
+  );
+
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      projectRef: SUPABASE_PROJECT_REF,
+      supabaseHost: new URL(SUPABASE_URL).hostname,
+      serviceRoleConfigured: Boolean(adminSupabase),
+      deliveryMode: 'on_site_download',
+    });
+  });
+
+  // Public Storefront Catalog Fallback (strictly public columns, published = true only)
+  app.get('/api/products', async (_req: Request, res: Response) => {
+    const PUBLIC_EXTENDED =
+      'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+    const PUBLIC_BASE =
+      'id, name, category, price, usd_price, cover, description, order_link, audio_url, published, sort_order, created_at, updated_at';
+    const PUBLIC_MINIMAL =
+      'id, name, category, price, cover, description, published, sort_order';
+
+    const isMissingCol = (err: { code?: string; message?: string } | null) =>
+      Boolean(
+        err &&
+          (err.code === 'PGRST204' ||
+            err.code === '42703' ||
+            /column/i.test(err.message || '')),
+      );
+
+    try {
+      const q = await publicSupabase
+        .from('music_packs')
+        .select(PUBLIC_EXTENDED)
+        .eq('published', true)
+        .order('sort_order', { ascending: true });
+
+      if (!q.error) {
+        res.json({ products: q.data || [] });
+        return;
+      }
+
+      if (isMissingCol(q.error)) {
+        console.warn('[GET /api/products] Extended music_packs columns missing; retrying base:', {
+          code: q.error.code,
+          message: q.error.message,
+        });
+        const fb = await publicSupabase
+          .from('music_packs')
+          .select(PUBLIC_BASE)
+          .eq('published', true)
+          .order('sort_order', { ascending: true });
+
+        if (!fb.error) {
+          res.json({ products: fb.data || [] });
+          return;
+        }
+
+        if (isMissingCol(fb.error)) {
+          console.warn('[GET /api/products] Base music_packs columns missing; retrying minimal:', {
+            code: fb.error.code,
+            message: fb.error.message,
+          });
+          const min = await publicSupabase
+            .from('music_packs')
+            .select(PUBLIC_MINIMAL)
+            .eq('published', true)
+            .order('sort_order', { ascending: true });
+
+          if (!min.error) {
+            res.json({ products: min.data || [] });
+            return;
+          }
+
+          console.error('[GET /api/products] Minimal music_packs query failed:', {
+            code: min.error.code,
+            message: min.error.message,
+            details: min.error.details,
+            hint: min.error.hint,
+          });
+          res.status(502).json({ error: min.error.message, products: [] });
+          return;
+        }
+
+        console.error('[GET /api/products] Base music_packs query failed:', {
+          code: fb.error.code,
+          message: fb.error.message,
+          details: fb.error.details,
+          hint: fb.error.hint,
+        });
+        res.status(502).json({ error: fb.error.message, products: [] });
+        return;
+      }
+
+      console.error('[GET /api/products] Extended music_packs query failed:', {
+        code: q.error.code,
+        message: q.error.message,
+        details: q.error.details,
+        hint: q.error.hint,
+      });
+      res.status(502).json({ error: q.error.message, products: [] });
+    } catch (err) {
+      console.error('[GET /api/products] Unexpected catalog error:', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch catalog.',
+        products: [],
+      });
+    }
+  });
+
+  // Authoritative Server-Side Checkout
+  app.post('/api/checkout', async (req: Request, res: Response) => {
+    try {
+      const { packId, customerName, customerEmail, customerPhone } = req.body as {
+        packId?: string;
+        customerName?: string;
+        customerEmail?: string;
+        customerPhone?: string;
+      };
+
+      if (!packId || !customerName?.trim() || !customerEmail?.trim() || !customerPhone?.trim()) {
+        res.status(400).json({
+          success: false,
+          error: 'Product ID, customer name, email, and phone number are required.',
+        });
+        return;
+      }
+
+      if (!isValidEmail(customerEmail)) {
+        res.status(400).json({
+          success: false,
+          error: 'Please enter a valid email address.',
+        });
+        return;
+      }
+
+      let pack: Record<string, unknown> | null = null;
+      let packError: { message?: string } | null = null;
+
+      if (adminSupabase) {
+        const adminLookup = await adminSupabase
+          .from('music_packs')
+          .select('*')
+          .eq('id', packId)
+          .eq('published', true)
+          .single();
+        if (!adminLookup.error && adminLookup.data) {
+          pack = adminLookup.data as Record<string, unknown>;
+        } else {
+          packError = adminLookup.error;
+        }
+      }
+
+      if (!pack) {
+        const publicLookup = await publicSupabase
+          .from('music_packs')
+          .select('*')
+          .eq('id', packId)
+          .eq('published', true)
+          .single();
+        if (!publicLookup.error && publicLookup.data) {
+          pack = publicLookup.data as Record<string, unknown>;
+          packError = null;
+        } else {
+          packError = publicLookup.error || packError;
+        }
+      }
+
+      if (!pack) {
+        const isConnectivityOrKeyError =
+          packError?.message &&
+          /fetch failed|network|invalid api key|enotfound|etimedout/i.test(packError.message);
+        if (isConnectivityOrKeyError) {
+          res.status(502).json({
+            success: false,
+            error: 'Store database connection error. Please try again in a moment.',
+          });
+          return;
+        }
+        res.status(404).json({
+          success: false,
+          error: 'This product is unavailable or could not be found.',
+        });
+        return;
+      }
+
+      if (pack.ordering_enabled === false) {
+        res.status(403).json({
+          success: false,
+          error: 'Ordering is currently disabled for this product.',
+        });
+        return;
+      }
+
+      const price = parsePriceServer(
+        typeof pack.price === 'string' ? pack.price : null,
+        typeof pack.usd_price === 'string' ? pack.usd_price : null,
+      );
+      if (!price.amount) {
+        res.status(400).json({
+          success: false,
+          error: 'This product does not have a valid checkout price configured.',
+        });
+        return;
+      }
+
+      const generatedRef = `OMS-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      if (price.currency === 'UGX') {
+        try {
+          const fnRes = await fetch(`${SUPABASE_URL}/functions/v1/bright-service`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            },
+            body: JSON.stringify({
+              pack_id: pack.id,
+              customer_name: customerName.trim(),
+              customer_email: customerEmail.trim(),
+              customer_phone: customerPhone.trim(),
+            }),
+          });
+
+          const fnBody = (await fnRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            payment_url?: string;
+            order_reference?: string;
+            order_id?: string;
+            error?: string;
+            message?: string;
+          };
+
+          if (fnRes.ok && fnBody.success && fnBody.payment_url) {
+            res.json({
+              success: true,
+              mode: 'jjuma_session',
+              payment_url: fnBody.payment_url,
+              order_reference: fnBody.order_reference || fnBody.order_id,
+              status: 'pending',
+            });
+            return;
+          }
+
+          const fallbackLink = sanitizeHttpUrl(
+            typeof pack.order_link === 'string' ? pack.order_link : '',
+          );
+          if (fallbackLink && adminSupabase) {
+            await adminSupabase.from('payment_orders').insert({
+              order_reference: generatedRef,
+              pack_id: pack.id,
+              product_name: pack.name,
+              customer_name: customerName.trim(),
+              customer_email: customerEmail.trim().toLowerCase(),
+              customer_phone: customerPhone.trim(),
+              amount: price.amount,
+              currency: price.currency,
+              status: 'pending',
+              delivery_status: 'pending',
+            });
+
+            res.json({
+              success: true,
+              mode: 'payment_link',
+              payment_url: fallbackLink,
+              order_reference: generatedRef,
+              status: 'pending',
+            });
+            return;
+          }
+
+          res.status(502).json({
+            success: false,
+            error:
+              fnBody.error ||
+              fnBody.message ||
+              'Unable to initialize JJuma payment session. Ensure bright-service or SUPABASE_SERVICE_ROLE_KEY is configured.',
+          });
+          return;
+        } catch {
+          res.status(502).json({
+            success: false,
+            error: 'Could not reach the JJuma payment gateway. Please try again shortly.',
+          });
+          return;
+        }
+      }
+
+      const directLink = sanitizeHttpUrl(
+        typeof pack.order_link === 'string' ? pack.order_link : '',
+      );
+      if (directLink) {
+        if (!adminSupabase) {
+          res.status(503).json({
+            success: false,
+            error:
+              'Tracked order creation requires SUPABASE_SERVICE_ROLE_KEY on the server so payment can be verified before unlocking downloads.',
+          });
+          return;
+        }
+
+        await adminSupabase.from('payment_orders').insert({
+          order_reference: generatedRef,
+          pack_id: pack.id,
+          product_name: pack.name,
+          customer_name: customerName.trim(),
+          customer_email: customerEmail.trim().toLowerCase(),
+          customer_phone: customerPhone.trim(),
+          amount: price.amount,
+          currency: price.currency,
+          status: 'pending',
+          delivery_status: 'pending',
+        });
+
+        res.json({
+          success: true,
+          mode: 'payment_link',
+          payment_url: directLink,
+          order_reference: generatedRef,
+          status: 'pending',
+        });
+        return;
+      }
+
+      res.status(400).json({
+        success: false,
+        error: 'Online checkout requires a valid UGX price or configured JJuma payment link.',
+      });
+    } catch (err) {
+      res.status(500).json({
+        success: false,
+        error: err instanceof Error ? err.message : 'Internal checkout error.',
+      });
+    }
+  });
+
+  // Secure Customer Order Verification
+  app.get('/api/orders/lookup', async (req: Request, res: Response) => {
+    const ref = String(req.query.ref || '').trim();
+    const email = String(req.query.email || '').trim().toLowerCase();
+
+    if (!ref || !email) {
+      res.status(400).json({ found: false, error: 'Order reference and email are required.' });
+      return;
+    }
+
+    if (!adminSupabase) {
+      res.status(503).json({
+        found: false,
+        error:
+          'Order verification requires SUPABASE_SERVICE_ROLE_KEY on the server. Contact support with your payment receipt.',
+      });
+      return;
+    }
+
+    try {
+      const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, '');
+      const orParts = [`order_reference.eq.${safeRef}`, `jjuma_transaction_id.eq.${safeRef}`];
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
+        orParts.push(`id.eq.${safeRef}`);
+      }
+
+      let { data: orders, error } = await adminSupabase
+        .from('payment_orders')
+        .select('*')
+        .ilike('customer_email', email)
+        .or(orParts.join(','))
+        .limit(1);
+
+      if (error && /order_reference/i.test(error.message)) {
+        const fallbackParts = [`jjuma_transaction_id.eq.${safeRef}`];
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeRef)) {
+          fallbackParts.push(`id.eq.${safeRef}`);
+        }
+        const retry = await adminSupabase
+          .from('payment_orders')
+          .select('*')
+          .ilike('customer_email', email)
+          .or(fallbackParts.join(','))
+          .limit(1);
+        orders = retry.data;
+        error = retry.error;
+      }
+
+      if (error || !orders || orders.length === 0) {
+        res.json({ found: false });
+        return;
+      }
+
+      const order = orders[0] as Record<string, unknown>;
+      const resolvedRef = String(order.order_reference || order.jjuma_transaction_id || order.id);
+      const isPaid = order.status === 'paid';
+
+      let authorizedDownloadEndpoint: string | null = null;
+      let deliveryInstructions: string | null = null;
+
+      if (isPaid) {
+        const dlToken = signDownloadToken(resolvedRef, email, 900);
+        authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
+
+        if (order.pack_id) {
+          const { data: product } = await adminSupabase
+            .from('music_packs')
+            .select('delivery_instructions')
+            .eq('id', order.pack_id)
+            .single();
+          if (product && typeof product.delivery_instructions === 'string') {
+            deliveryInstructions = product.delivery_instructions;
+          }
+        }
+      }
+
+      res.json({
+        found: true,
+        order: {
+          order_reference: resolvedRef,
+          product_name: order.product_name || 'Digital Purchase',
+          amount: order.amount || 0,
+          currency: order.currency || 'UGX',
+          status: order.status || 'pending',
+          download_locked: !isPaid,
+          delivery_status: order.delivery_status || 'pending',
+          download_url: authorizedDownloadEndpoint,
+          delivery_instructions: isPaid ? deliveryInstructions : null,
+          created_at: order.created_at,
+        },
+      });
+    } catch {
+      res.status(500).json({ found: false, error: 'Unable to look up order status right now.' });
+    }
+  });
+
+  // Protected Backend Download Endpoint
+  app.get('/api/downloads/:orderRef', async (req: Request, res: Response) => {
+    const orderRef = String(req.params.orderRef || '').trim();
+    const token = String(req.query.token || '').trim();
+    const emailParam = String(req.query.email || '').trim().toLowerCase();
+
+    if (!adminSupabase) {
+      res.status(503).json({ error: 'Server download authorization is not configured.' });
+      return;
+    }
+
+    let verifiedEmail = '';
+    if (token) {
+      const check = verifyDownloadToken(token, orderRef);
+      if (!check.valid || !check.email) {
+        res.status(403).json({ error: check.reason || 'Invalid or expired download authorization.' });
+        return;
+      }
+      verifiedEmail = check.email;
+    } else if (emailParam) {
+      verifiedEmail = emailParam;
+    } else {
+      res.status(401).json({ error: 'Download authorization token or matching email is required.' });
+      return;
+    }
+
+    const safeOrderRef = orderRef.replace(/[^a-zA-Z0-9_-]/g, '');
+    const dlOrParts = [
+      `order_reference.eq.${safeOrderRef}`,
+      `jjuma_transaction_id.eq.${safeOrderRef}`,
+    ];
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeOrderRef)) {
+      dlOrParts.push(`id.eq.${safeOrderRef}`);
+    }
+
+    let { data: orders, error } = await adminSupabase
+      .from('payment_orders')
+      .select('*')
+      .ilike('customer_email', verifiedEmail)
+      .or(dlOrParts.join(','))
+      .limit(1);
+
+    if (error && /order_reference/i.test(error.message)) {
+      const fallbackParts = [`jjuma_transaction_id.eq.${safeOrderRef}`];
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeOrderRef)) {
+        fallbackParts.push(`id.eq.${safeOrderRef}`);
+      }
+      const retry = await adminSupabase
+        .from('payment_orders')
+        .select('*')
+        .ilike('customer_email', verifiedEmail)
+        .or(fallbackParts.join(','))
+        .limit(1);
+      orders = retry.data;
+      error = retry.error;
+    }
+
+    if (error || !orders || orders.length === 0) {
+      res.status(404).json({ error: 'No matching order found for this account.' });
+      return;
+    }
+
+    const order = orders[0] as Record<string, unknown>;
+    if (order.status !== 'paid') {
+      res.status(403).json({
+        error: `Download locked. Current order status is "${order.status}".`,
+      });
+      return;
+    }
+
+    if (!order.pack_id) {
+      res.status(404).json({ error: 'No downloadable product linked to this order.' });
+      return;
+    }
+
+    const { data: product } = await adminSupabase
+      .from('music_packs')
+      .select('*')
+      .eq('id', order.pack_id)
+      .single();
+
+    if (!product) {
+      res.status(404).json({ error: 'Purchased product record no longer exists.' });
+      return;
+    }
+
+    const signedUrl = await createSignedDownloadForProduct(product);
+    if (!signedUrl) {
+      res.status(404).json({
+        error:
+          'No downloadable file or delivery link has been uploaded for this product yet. Contact support.',
+      });
+      return;
+    }
+
+    if (req.query.format === 'json') {
+      res.json({
+        downloadUrl: signedUrl,
+        expiresInSeconds: 900,
+        deliveryInstructions: product.delivery_instructions || null,
+      });
+      return;
+    }
+
+    res.redirect(302, signedUrl);
+  });
+
+  // =========================================================================
+  // PROTECTED ADMIN ROUTES (Every endpoint below verifies JWT + admin RBAC)
+  // =========================================================================
+
+  app.get('/api/admin/session', requireAdmin, (req: AdminRequest, res: Response) => {
+    res.json({
+      authenticated: true,
+      authorized: true,
+      role: 'admin',
+      email: req.admin?.email || '',
+    });
+  });
+
+  app.get('/api/admin/products', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const db = getPrivilegedAdminClient(req);
+    const { data, error } = await db
+      .from('music_packs')
+      .select('*')
+      .order('sort_order', { ascending: true });
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ products: data || [] });
+  });
+
+  app.post('/api/admin/products', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const db = getPrivilegedAdminClient(req);
+    const body = req.body as Record<string, unknown>;
+    const name = String(body.name || '').trim();
+    if (!name) {
+      res.status(400).json({ error: 'Product name is required.' });
+      return;
+    }
+
+    const corePayload = {
+      name,
+      category: String(body.category || 'Other'),
+      price: String(body.price || ''),
+      usd_price: String(body.usd_price || ''),
+      cover: sanitizeHttpUrl(String(body.cover || '')),
+      description: String(body.description || ''),
+      drive: sanitizeHttpUrl(String(body.drive || '')),
+      order_link: sanitizeHttpUrl(String(body.order_link || '')),
+      audio_url: sanitizeHttpUrl(String(body.audio_url || '')),
+      published: Boolean(body.published),
+      sort_order: Number(body.sort_order || 0),
+    };
+
+    const extendedPayload = {
+      ...corePayload,
+      slug: String(body.slug || ''),
+      track_count: typeof body.track_count === 'number' ? body.track_count : null,
+      ordering_enabled: body.ordering_enabled !== false,
+      download_path: body.download_path ? String(body.download_path) : null,
+      delivery_instructions: body.delivery_instructions ? String(body.delivery_instructions) : null,
+    };
+
+    let result = await db.from('music_packs').insert(extendedPayload).select().single();
+    let warning: string | undefined;
+
+    if (
+      result.error &&
+      (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
+    ) {
+      result = await db.from('music_packs').insert(corePayload).select().single();
+      warning =
+        'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+    }
+
+    if (result.error) {
+      res.status(400).json({ error: result.error.message });
+      return;
+    }
+
+    res.status(201).json({ product: result.data, warning });
+  });
+
+  app.patch('/api/admin/products/:id', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Product id is required.' });
+      return;
+    }
+    const db = getPrivilegedAdminClient(req);
+    const body = req.body as Record<string, unknown>;
+
+    const coreUpdates: Record<string, unknown> = {};
+    if ('name' in body) coreUpdates.name = String(body.name || '').trim();
+    if ('category' in body) coreUpdates.category = String(body.category || 'Other');
+    if ('price' in body) coreUpdates.price = String(body.price || '');
+    if ('usd_price' in body) coreUpdates.usd_price = String(body.usd_price || '');
+    if ('cover' in body) coreUpdates.cover = sanitizeHttpUrl(String(body.cover || ''));
+    if ('description' in body) coreUpdates.description = String(body.description || '');
+    if ('drive' in body) coreUpdates.drive = sanitizeHttpUrl(String(body.drive || ''));
+    if ('order_link' in body) coreUpdates.order_link = sanitizeHttpUrl(String(body.order_link || ''));
+    if ('audio_url' in body) coreUpdates.audio_url = sanitizeHttpUrl(String(body.audio_url || ''));
+    if ('published' in body) coreUpdates.published = Boolean(body.published);
+    if ('sort_order' in body) coreUpdates.sort_order = Number(body.sort_order || 0);
+
+    const extendedUpdates: Record<string, unknown> = { ...coreUpdates };
+    if ('slug' in body) extendedUpdates.slug = String(body.slug || '');
+    if ('track_count' in body)
+      extendedUpdates.track_count = typeof body.track_count === 'number' ? body.track_count : null;
+    if ('ordering_enabled' in body)
+      extendedUpdates.ordering_enabled = body.ordering_enabled !== false;
+    if ('download_path' in body)
+      extendedUpdates.download_path = body.download_path ? String(body.download_path) : null;
+    if ('delivery_instructions' in body)
+      extendedUpdates.delivery_instructions = body.delivery_instructions
+        ? String(body.delivery_instructions)
+        : null;
+
+    let result = await db
+      .from('music_packs')
+      .update(extendedUpdates)
+      .eq('id', id)
+      .select()
+      .single();
+    let warning: string | undefined;
+
+    if (
+      result.error &&
+      (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
+    ) {
+      result = await db
+        .from('music_packs')
+        .update(coreUpdates)
+        .eq('id', id)
+        .select()
+        .single();
+      warning =
+        'Updated core fields. Run the SQL migration to enable extended catalog columns.';
+    }
+
+    if (result.error) {
+      res.status(400).json({ error: result.error.message });
+      return;
+    }
+
+    res.json({ product: result.data, warning });
+  });
+
+  app.delete('/api/admin/products/:id', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Product id is required.' });
+      return;
+    }
+    const db = getPrivilegedAdminClient(req);
+    const { error } = await db.from('music_packs').delete().eq('id', id);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/products', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const { confirm } = (req.body || {}) as { confirm?: string };
+    if (confirm !== 'DELETE ALL') {
+      res.status(400).json({ error: 'Explicit confirmation phrase "DELETE ALL" is required.' });
+      return;
+    }
+    const db = getPrivilegedAdminClient(req);
+    const { error } = await db.from('music_packs').delete().not('id', 'is', null);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/storage', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const { bucket, objectPath } = (req.body || {}) as {
+      bucket?: string;
+      objectPath?: string;
+    };
+    if (!bucket || !objectPath) {
+      res.status(400).json({ error: 'bucket and objectPath are required.' });
+      return;
+    }
+    if (![PRIMARY_ASSET_BUCKET, FALLBACK_ASSET_BUCKET, PRIVATE_DOWNLOAD_BUCKET].includes(bucket)) {
+      res.status(400).json({ error: 'Invalid storage bucket.' });
+      return;
+    }
+    const db = getPrivilegedAdminClient(req);
+    const { error } = await db.storage.from(bucket).remove([objectPath]);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/settings', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const entries = (req.body?.settings || []) as Array<{ key: string; value: unknown }>;
+    if (!Array.isArray(entries) || entries.length === 0) {
+      res.status(400).json({ error: 'settings array is required.' });
+      return;
+    }
+    const allowedKeys = new Set([
+      'whatsapp',
+      'accent',
+      'preview_link',
+      'preview_enabled',
+      'private_notes',
+    ]);
+    const db = getPrivilegedAdminClient(req);
+    for (const entry of entries) {
+      if (!allowedKeys.has(entry.key)) {
+        res.status(400).json({ error: `Disallowed setting key: ${entry.key}` });
+        return;
+      }
+      const { error } = await db
+        .from('store_settings')
+        .upsert(
+          { key: entry.key, value: entry.value, updated_at: new Date().toISOString() },
+          { onConflict: 'key' },
+        );
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/system-status', requireAdmin, (_req: AdminRequest, res: Response) => {
+    res.json({
+      deliveryMode: 'on_site_download',
+      serviceRoleConfigured: Boolean(SUPABASE_SERVICE_ROLE_KEY),
+      jjumaWebhookSecretConfigured: Boolean(JJUMA_WEBHOOK_SECRET),
+      supabaseUrlConfigured: Boolean(SUPABASE_URL),
+    });
+  });
+
+  app.get('/api/admin/orders', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const db = getPrivilegedAdminClient(req);
+    const [ordersRes, eventsRes] = await Promise.all([
+      db.from('payment_orders').select('*').order('created_at', { ascending: false }).limit(100),
+      db.from('payment_events').select('*').order('created_at', { ascending: false }).limit(50),
+    ]);
+
+    res.json({
+      orders: ordersRes.data || [],
+      events: eventsRes.error ? [] : eventsRes.data || [],
+    });
+  });
+
+  app.post('/api/admin/retry-delivery', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const { orderId } = req.body as { orderId?: string };
+    if (!orderId) {
+      res.status(400).json({ error: 'orderId is required.' });
+      return;
+    }
+
+    if (!adminSupabase) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to generate signed download links.',
+      });
+      return;
+    }
+
+    const { data: order, error: orderErr } = await adminSupabase
+      .from('payment_orders')
+      .select('*')
+      .eq('id', orderId)
+      .single();
+
+    if (orderErr || !order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    if (order.status !== 'paid') {
+      res.status(400).json({ error: 'Only verified paid orders can generate download links.' });
+      return;
+    }
+
+    let downloadUrl: string | null = null;
+    if (order.pack_id) {
+      const { data: pack } = await adminSupabase
+        .from('music_packs')
+        .select('*')
+        .eq('id', order.pack_id)
+        .single();
+      if (pack) {
+        downloadUrl = await createSignedDownloadForProduct(pack);
+      }
+    }
+
+    if (!downloadUrl) {
+      res.status(404).json({
+        error: 'No downloadable file or delivery link is attached to this product yet.',
+      });
+      return;
+    }
+
+    await adminSupabase
+      .from('payment_orders')
+      .update({
+        delivery_status: 'unlocked_on_site',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', order.id);
+
+    res.json({
+      success: true,
+      downloadUrl,
+      message: 'Generated a fresh 15-minute signed download link for this verified paid order.',
+    });
+  });
+
+  app.get('/api/admin/webhook-diagnostics', requireAdmin, async (_req: AdminRequest, res: Response) => {
+    const hostname = `${SUPABASE_PROJECT_REF}.supabase.co`;
+    let resolvedIps: string[] = [];
+    let dnsResolved = false;
+
+    try {
+      const addrs = await dns.resolve4(hostname);
+      resolvedIps = addrs;
+      dnsResolved = addrs.length > 0;
+    } catch {
+      dnsResolved = false;
+    }
+
+    const webhookEndpoint = `https://${hostname}/functions/v1/jjuma-webhook`;
+    const brightEndpoint = `https://${hostname}/functions/v1/bright-service`;
+
+    let webhookStatus: number | null = null;
+    let webhookReachable = false;
+    try {
+      const wr = await fetch(webhookEndpoint, { method: 'OPTIONS' });
+      webhookStatus = wr.status;
+      webhookReachable = wr.status < 500;
+    } catch {
+      webhookReachable = false;
+    }
+
+    let brightServiceStatus: number | null = null;
+    let brightServiceReachable = false;
+    try {
+      const br = await fetch(brightEndpoint, { method: 'OPTIONS' });
+      brightServiceStatus = br.status;
+      brightServiceReachable = br.status < 500;
+    } catch {
+      brightServiceReachable = false;
+    }
+
+    res.json({
+      dnsResolved,
+      resolvedIps,
+      webhookEndpoint,
+      webhookReachable,
+      webhookStatus,
+      brightServiceReachable,
+      brightServiceStatus,
+      checkedAt: new Date().toISOString(),
+      note: 'Use https://uohlrkrrykqzzudsejmd.supabase.co/functions/v1/jjuma-webhook in JJuma.',
+    });
+  });
+
+  // SEO: robots.txt & sitemap.xml (strictly excludes /admin)
+  app.get('/robots.txt', (req: Request, res: Response) => {
+    const base = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    res.type('text/plain').send(
+      `User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: ${base.replace(/\/+$/, '')}/sitemap.xml\n`,
+    );
+  });
+
+  app.get('/sitemap.xml', (req: Request, res: Response) => {
+    const base = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(
+      /\/+$/,
+      '',
+    );
+    const routes = ['/', '/dj-drops', '/music-library', '/dj-software', '/support'];
+    const urls = routes
+      .map(
+        (r) =>
+          `  <url>\n    <loc>${base}${r}</loc>\n    <changefreq>weekly</changefreq>\n  </url>`,
+      )
+      .join('\n');
+    res
+      .type('application/xml')
+      .send(
+        `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>`,
+      );
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`One Music Store listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

@@ -1,0 +1,6 @@
+{
+  "name": "One Music Store",
+  "description": "Digital DJ Drops, Voiceovers, Music Library Packs, and DJ Software by One Spencer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,655 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Download,
+  ExternalLink,
+  Loader2,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import { useStore } from '../context/StoreContext';
+import { buildWhatsAppUrl, parsePriceInfo } from '../lib/supabase';
+import type { CheckoutResult, Product } from '../types/store';
+
+interface CheckoutModalProps {
+  product: Product | null;
+  onClose: () => void;
+  onViewOrder?: (orderReference: string) => void;
+}
+
+type OrderPaymentState = 'pending' | 'paid' | 'failed' | 'cancelled';
+type DownloadProgressStage =
+  | 'locked'
+  | 'ready'
+  | 'preparing'
+  | 'downloading'
+  | 'completed'
+  | 'error';
+
+interface OrderLookupStatus {
+  status: OrderPaymentState;
+  downloadLocked: boolean;
+  downloadUrl: string | null;
+  deliveryInstructions: string | null;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalProps) {
+  const { settings } = useStore();
+  const [customerName, setCustomerName] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<CheckoutResult | null>(null);
+
+  const [orderLookup, setOrderLookup] = useState<OrderLookupStatus | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [downloadStage, setDownloadStage] = useState<DownloadProgressStage>('locked');
+  const [downloadPercent, setDownloadPercent] = useState(0);
+  const [downloadedBytes, setDownloadedBytes] = useState(0);
+  const [totalBytes, setTotalBytes] = useState<number | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setError(null);
+    setResult(null);
+    setOrderLookup(null);
+    setCheckingStatus(false);
+    setDownloadStage('locked');
+    setDownloadPercent(0);
+    setDownloadedBytes(0);
+    setTotalBytes(null);
+    setDownloadError(null);
+  }, [product?.id]);
+
+  const checkOrderProgress = useCallback(async () => {
+    if (!result?.order_reference || !customerEmail.trim()) return;
+    setCheckingStatus(true);
+    try {
+      const params = new URLSearchParams({
+        ref: result.order_reference,
+        email: customerEmail.trim(),
+      });
+      const res = await fetch(`/api/orders/lookup?${params.toString()}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const body = (await res.json()) as {
+        found?: boolean;
+        order?: {
+          status?: string;
+          download_locked?: boolean;
+          download_url?: string | null;
+          delivery_instructions?: string | null;
+        };
+      };
+      if (!body.found || !body.order) return;
+
+      const normalizedStatus = (
+        ['paid', 'failed', 'cancelled'].includes(String(body.order.status))
+          ? body.order.status
+          : 'pending'
+      ) as OrderPaymentState;
+      const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
+      const nextLookup: OrderLookupStatus = {
+        status: normalizedStatus,
+        downloadLocked: locked,
+        downloadUrl: body.order.download_url || null,
+        deliveryInstructions: body.order.delivery_instructions || null,
+      };
+      setOrderLookup(nextLookup);
+      if (!locked && nextLookup.downloadUrl) {
+        setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
+      } else {
+        setDownloadStage('locked');
+      }
+    } catch {
+      // keep current state if transient polling error occurs
+    } finally {
+      setCheckingStatus(false);
+    }
+  }, [result?.order_reference, customerEmail]);
+
+  useEffect(() => {
+    if (!result?.success || !result.order_reference) return;
+    void checkOrderProgress();
+
+    if (orderLookup?.status && orderLookup.status !== 'pending') {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      void checkOrderProgress();
+    }, 5000);
+
+    return () => window.clearInterval(timer);
+  }, [result?.success, result?.order_reference, orderLookup?.status, checkOrderProgress]);
+
+  if (!product) return null;
+
+  const priceInfo = parsePriceInfo(product.price, product.usd_price);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (!customerName.trim() || !customerEmail.trim() || !customerPhone.trim()) {
+      setError('Please enter your name, email address, and phone number.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          packId: product.id,
+          customerName: customerName.trim(),
+          customerEmail: customerEmail.trim(),
+          customerPhone: customerPhone.trim(),
+        }),
+      });
+
+      const data = (await response.json()) as CheckoutResult;
+
+      if (!response.ok || !data.success || !data.payment_url) {
+        throw new Error(
+          data.error ||
+            data.message ||
+            'Could not initialize payment right now. Please try again or contact support.',
+        );
+      }
+
+      setResult(data);
+      setOrderLookup({
+        status: 'pending',
+        downloadLocked: true,
+        downloadUrl: null,
+        deliveryInstructions: null,
+      });
+      setDownloadStage('locked');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start checkout. Please try again or reach us via WhatsApp.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStartDownload = async () => {
+    if (!orderLookup?.downloadUrl) return;
+    setDownloadError(null);
+    setDownloadStage('preparing');
+    setDownloadPercent(10);
+    setDownloadedBytes(0);
+    setTotalBytes(null);
+
+    try {
+      const sep = orderLookup.downloadUrl.includes('?') ? '&' : '?';
+      const metaRes = await fetch(`${orderLookup.downloadUrl}${sep}format=json`, {
+        cache: 'no-store',
+      });
+      const meta = (await metaRes.json().catch(() => ({}))) as {
+        downloadUrl?: string;
+        error?: string;
+      };
+
+      if (!metaRes.ok || !meta.downloadUrl) {
+        throw new Error(meta.error || 'Unable to prepare your secure download link.');
+      }
+
+      const targetUrl = meta.downloadUrl;
+      setDownloadStage('downloading');
+      setDownloadPercent(20);
+
+      try {
+        const fileRes = await fetch(targetUrl);
+        if (!fileRes.ok) {
+          throw new Error(`Download failed (${fileRes.status}).`);
+        }
+
+        const contentLengthHeader = fileRes.headers.get('content-length');
+        const expectedTotal = contentLengthHeader ? Number(contentLengthHeader) : null;
+        if (expectedTotal && Number.isFinite(expectedTotal) && expectedTotal > 0) {
+          setTotalBytes(expectedTotal);
+        }
+
+        const reader = fileRes.body?.getReader();
+        if (!reader) {
+          const blob = await fileRes.blob();
+          setDownloadedBytes(blob.size);
+          setTotalBytes(blob.size);
+          setDownloadPercent(100);
+          const blobUrl = URL.createObjectURL(blob);
+          const anchor = document.createElement('a');
+          anchor.href = blobUrl;
+          anchor.download = `${product.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'download'}`;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+          setDownloadStage('completed');
+          return;
+        }
+
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            setDownloadedBytes(received);
+            if (expectedTotal && expectedTotal > 0) {
+              const pct = Math.min(99, Math.max(20, Math.round((received / expectedTotal) * 100)));
+              setDownloadPercent(pct);
+            } else {
+              setDownloadPercent((prev) => Math.min(92, prev + 8));
+            }
+          }
+        }
+
+        const blob = new Blob(chunks as BlobPart[], {
+          type: fileRes.headers.get('content-type') || 'application/octet-stream',
+        });
+        const urlPath = new URL(targetUrl).pathname;
+        const rawFilename = urlPath.slice(urlPath.lastIndexOf('/') + 1) || `${product.name}.zip`;
+        const blobUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = decodeURIComponent(rawFilename);
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+        setTotalBytes(received);
+        setDownloadPercent(100);
+        setDownloadStage('completed');
+      } catch {
+        // Cross-origin external delivery links (e.g. Google Drive) do not allow JS byte streaming;
+        // trigger direct browser download navigation and mark handoff complete.
+        setDownloadPercent(100);
+        setDownloadStage('completed');
+        window.location.assign(orderLookup.downloadUrl);
+      }
+    } catch (err) {
+      setDownloadStage('error');
+      setDownloadPercent(0);
+      setDownloadError(
+        err instanceof Error ? err.message : 'Unable to start download. Please retry.',
+      );
+    }
+  };
+
+  const whatsappContact = buildWhatsAppUrl(
+    settings.whatsapp,
+    `Hello One Music Store, I want to order "${product.name}" (${priceInfo.formatted}).`,
+  );
+
+  const currentPaymentStatus: OrderPaymentState = orderLookup?.status || 'pending';
+  const isPaidUnlocked =
+    currentPaymentStatus === 'paid' && !orderLookup?.downloadLocked && Boolean(orderLookup?.downloadUrl);
+
+  const overallProgressPercent =
+    currentPaymentStatus === 'failed' || currentPaymentStatus === 'cancelled'
+      ? 0
+      : !isPaidUnlocked
+        ? 35
+        : downloadStage === 'completed'
+          ? 100
+          : downloadStage === 'downloading'
+            ? Math.max(75, downloadPercent)
+            : downloadStage === 'preparing'
+              ? 78
+              : 75;
+
+  const progressBarColor =
+    currentPaymentStatus === 'failed' || currentPaymentStatus === 'cancelled' || downloadStage === 'error'
+      ? 'bg-rose-500'
+      : downloadStage === 'completed' || isPaidUnlocked
+        ? 'bg-emerald-500'
+        : 'bg-blue-500';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="checkout-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+    >
+      <div className="w-full max-w-md rounded-2xl border border-[#232734] bg-[#111217] p-6 shadow-2xl">
+        <div className="flex items-start justify-between gap-4 border-b border-[#232734] pb-4">
+          <div>
+            <p className="text-xs font-medium text-blue-400">Secure Order Checkout</p>
+            <h2 id="checkout-modal-title" className="mt-1 font-display text-lg font-bold text-zinc-100">
+              {product.name}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close checkout modal"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#232734] text-zinc-400 hover:border-zinc-500 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="mt-4 flex items-center justify-between rounded-xl border border-[#232734] bg-[#0B0C10] px-4 py-3">
+          <div>
+            <span className="block text-xs text-zinc-400">{product.category}</span>
+            <span className="text-xs text-zinc-500">Authoritative store total</span>
+          </div>
+          <span className="font-mono-tabular text-lg font-bold text-blue-400">
+            {priceInfo.formatted}
+          </span>
+        </div>
+
+        {result?.success && result.payment_url ? (
+          <div className="mt-5 space-y-4">
+            {/* Digital Product Download Progress Indicator */}
+            <div className="rounded-xl border border-[#232734] bg-[#0B0C10] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                  {downloadStage === 'completed' ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  ) : downloadStage === 'downloading' || downloadStage === 'preparing' ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+                  ) : isPaidUnlocked ? (
+                    <Download className="h-4 w-4 text-emerald-400" />
+                  ) : currentPaymentStatus === 'failed' || currentPaymentStatus === 'cancelled' ? (
+                    <AlertCircle className="h-4 w-4 text-rose-400" />
+                  ) : (
+                    <Clock className="h-4 w-4 text-amber-400" />
+                  )}
+                  <span>
+                    {downloadStage === 'completed'
+                      ? 'Download Complete'
+                      : downloadStage === 'downloading'
+                        ? 'Downloading Digital Files'
+                        : downloadStage === 'preparing'
+                          ? 'Preparing Secure File'
+                          : downloadStage === 'error'
+                            ? 'Download Error'
+                            : isPaidUnlocked
+                              ? 'Payment Verified · Ready to Download'
+                              : currentPaymentStatus === 'failed'
+                                ? 'Payment Failed · Download Locked'
+                                : currentPaymentStatus === 'cancelled'
+                                  ? 'Payment Cancelled · Download Locked'
+                                  : 'Pending Payment Verification'}
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-xs font-semibold text-zinc-300">
+                  {overallProgressPercent}%
+                </span>
+              </div>
+
+              <div
+                role="progressbar"
+                aria-label="Digital product download progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={overallProgressPercent}
+                className="h-2 w-full overflow-hidden rounded-full bg-[#1D202C]"
+              >
+                <div
+                  className={`h-full transition-[width] duration-300 ${progressBarColor}`}
+                  style={{ width: `${overallProgressPercent}%` }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span className="text-zinc-200">1. Order Created</span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    isPaidUnlocked
+                      ? 'text-emerald-400'
+                      : currentPaymentStatus === 'pending'
+                        ? 'text-blue-400'
+                        : 'text-rose-400'
+                  }
+                >
+                  2. Payment {isPaidUnlocked ? 'Verified' : currentPaymentStatus}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    downloadStage === 'completed'
+                      ? 'text-emerald-400'
+                      : isPaidUnlocked
+                        ? 'text-zinc-200'
+                        : 'text-zinc-500'
+                  }
+                >
+                  3. {downloadStage === 'completed' ? 'Downloaded' : 'Download'}
+                </span>
+              </div>
+
+              {downloadStage === 'downloading' && (
+                <p className="font-mono-tabular text-[11px] text-blue-300">
+                  Transferred {formatBytes(downloadedBytes)}
+                  {totalBytes ? ` of ${formatBytes(totalBytes)}` : ''}
+                </p>
+              )}
+
+              {result.order_reference && (
+                <p className="font-mono-tabular text-xs text-zinc-300 border-t border-[#1D202C] pt-2.5">
+                  Order Reference: <strong className="text-white">{result.order_reference}</strong>
+                </p>
+              )}
+
+              {!isPaidUnlocked && (
+                <p className="flex items-start gap-1.5 text-xs leading-relaxed text-zinc-400">
+                  <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span>
+                    Digital downloads remain locked until JJuma Pay confirms your payment on the
+                    server. This status updates automatically once settled.
+                  </span>
+                </p>
+              )}
+
+              {downloadError && (
+                <p role="alert" className="text-xs text-rose-300">
+                  {downloadError}
+                </p>
+              )}
+
+              {isPaidUnlocked && orderLookup?.deliveryInstructions && (
+                <p className="rounded-lg border border-[#1D202C] bg-[#111217] p-2.5 text-xs text-zinc-300 whitespace-pre-wrap">
+                  {orderLookup.deliveryInstructions}
+                </p>
+              )}
+            </div>
+
+            {isPaidUnlocked ? (
+              <button
+                type="button"
+                onClick={handleStartDownload}
+                disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
+              >
+                {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Downloading ({overallProgressPercent}%)</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" />
+                    <span>
+                      {downloadStage === 'completed' ? 'Download Files Again' : 'Download Files Now'}
+                    </span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <>
+                <a
+                  href={result.payment_url}
+                  target="_top"
+                  rel="noopener noreferrer"
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
+                >
+                  <span>Proceed to JJuma Pay</span>
+                  <ExternalLink className="h-4 w-4" />
+                </a>
+
+                <button
+                  type="button"
+                  onClick={() => void checkOrderProgress()}
+                  disabled={checkingStatus}
+                  className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#2A2F3F] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-blue-500/50 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  <span>
+                    {checkingStatus ? 'Checking payment status...' : 'Refresh Payment & Download Status'}
+                  </span>
+                </button>
+              </>
+            )}
+
+            {result.order_reference && onViewOrder && (
+              <button
+                type="button"
+                onClick={() => onViewOrder(result.order_reference!)}
+                className="w-full rounded-lg border border-[#2A2F3F] bg-[#171922] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-blue-500/50 cursor-pointer"
+              >
+                Open Order Confirmation &amp; Download Page
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full rounded-lg border border-[#232734] px-4 py-2 text-xs font-medium text-zinc-400 hover:bg-[#171922] cursor-pointer"
+            >
+              Close Window
+            </button>
+          </div>
+        ) : !priceInfo.hasPrice ? (
+          <div className="mt-5 space-y-4">
+            <p className="text-sm text-zinc-300">
+              Online checkout requires a configured price for this item. Contact One Music Store
+              directly to confirm availability and pricing.
+            </p>
+            <a
+              href={whatsappContact}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500"
+            >
+              <span>Inquire via WhatsApp</span>
+              <ExternalLink className="h-4 w-4" />
+            </a>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="checkout-name" className="block text-xs font-medium text-zinc-300">
+                Full name
+              </label>
+              <input
+                id="checkout-name"
+                type="text"
+                required
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="DJ / Customer name"
+                className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="checkout-email" className="block text-xs font-medium text-zinc-300">
+                Email address (used to verify your order &amp; downloads)
+              </label>
+              <input
+                id="checkout-email"
+                type="email"
+                required
+                value={customerEmail}
+                onChange={(e) => setCustomerEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="checkout-phone" className="block text-xs font-medium text-zinc-300">
+                Mobile money / phone number
+              </label>
+              <input
+                id="checkout-phone"
+                type="tel"
+                required
+                value={customerPhone}
+                onChange={(e) => setCustomerPhone(e.target.value)}
+                placeholder="e.g. +256 760 000 000"
+                className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <p>{error}</p>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Creating pending order...</span>
+                </>
+              ) : (
+                <span>Continue to Payment</span>
+              )}
+            </button>
+
+            <div className="flex items-center justify-between text-[11px] text-zinc-500">
+              <span className="inline-flex items-center gap-1">
+                <ShieldCheck className="h-3.5 w-3.5 text-blue-400" />
+                Verified by server webhook before unlock
+              </span>
+              <a
+                href={whatsappContact}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-zinc-400 hover:text-zinc-200 underline"
+              >
+                Need help?
+              </a>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
