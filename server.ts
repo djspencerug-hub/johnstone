@@ -456,9 +456,17 @@ function getPrivilegedAdminClient(req: AdminRequest) {
   });
 }
 
-async function createSignedDownloadForProduct(
+function sanitizeDeliveryUrl(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withScheme = /^(drive|docs)\.google\.com\//i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  return sanitizeHttpUrl(withScheme);
+}
+
+async function resolveDownloadTargetForProduct(
   product: Record<string, unknown>,
-): Promise<string | null> {
+): Promise<{ url: string; isExternalLink: boolean } | null> {
   const downloadPath =
     typeof product.download_path === 'string' ? product.download_path.trim() : '';
   if (downloadPath && adminSupabase) {
@@ -469,11 +477,11 @@ async function createSignedDownloadForProduct(
       .from(bucket)
       .createSignedUrl(objectPath, 900);
     if (!error && data?.signedUrl) {
-      return data.signedUrl;
+      return { url: data.signedUrl, isExternalLink: false };
     }
   }
-  const drive = typeof product.drive === 'string' ? sanitizeHttpUrl(product.drive) : '';
-  return drive || null;
+  const drive = typeof product.drive === 'string' ? sanitizeDeliveryUrl(product.drive) : '';
+  return drive ? { url: drive, isExternalLink: true } : null;
 }
 
 function parseTimestampMs(rawTs: string): number | null {
@@ -1482,6 +1490,8 @@ async function startServer() {
       let authorizedDownloadEndpoint: string | null = null;
       let deliveryInstructions: string | null = null;
       let hasDownloadFile = false;
+      let isExternalRedirect = false;
+      let directRedirectUrl: string | null = null;
 
       if (order.pack_id && (isPaid || !productName)) {
         const { data: product } = await adminSupabase
@@ -1498,10 +1508,14 @@ async function startServer() {
             if (typeof pRec.delivery_instructions === 'string') {
               deliveryInstructions = pRec.delivery_instructions;
             }
-            hasDownloadFile = Boolean(
-              (typeof pRec.download_path === 'string' && pRec.download_path.trim()) ||
-                (typeof pRec.drive === 'string' && sanitizeHttpUrl(pRec.drive)),
+            const hasStorageFile = Boolean(
+              typeof pRec.download_path === 'string' && pRec.download_path.trim(),
             );
+            const driveUrl =
+              typeof pRec.drive === 'string' ? sanitizeDeliveryUrl(pRec.drive) : '';
+            hasDownloadFile = hasStorageFile || Boolean(driveUrl);
+            isExternalRedirect = !hasStorageFile && Boolean(driveUrl);
+            directRedirectUrl = isExternalRedirect ? driveUrl : null;
           }
         }
       }
@@ -1522,6 +1536,8 @@ async function startServer() {
           status: isPaid ? 'paid' : String(order.status || 'pending').toLowerCase(),
           download_locked: !isPaid,
           has_download_file: hasDownloadFile,
+          is_external_redirect: isPaid ? isExternalRedirect : false,
+          direct_redirect_url: isPaid ? directRedirectUrl : null,
           delivery_status: isPaid
             ? String(order.delivery_status || 'unlocked_on_site')
             : String(order.delivery_status || 'pending'),
@@ -1635,25 +1651,26 @@ async function startServer() {
       return;
     }
 
-    const signedUrl = await createSignedDownloadForProduct(product);
-    if (!signedUrl) {
+    const target = await resolveDownloadTargetForProduct(product);
+    if (!target) {
       res.status(404).json({
         error:
-          'No downloadable file or delivery link has been uploaded for this product yet. Contact support.',
+          'No downloadable file or Google Drive link has been attached to this product yet. Contact support.',
       });
       return;
     }
 
     if (req.query.format === 'json') {
       res.json({
-        downloadUrl: signedUrl,
+        downloadUrl: target.url,
+        isExternalLink: target.isExternalLink,
         expiresInSeconds: 900,
         deliveryInstructions: product.delivery_instructions || null,
       });
       return;
     }
 
-    res.redirect(302, signedUrl);
+    res.redirect(302, target.url);
   });
 
   // =========================================================================
@@ -1944,7 +1961,8 @@ async function startServer() {
         .eq('id', order.pack_id)
         .single();
       if (pack) {
-        downloadUrl = await createSignedDownloadForProduct(pack);
+        const target = await resolveDownloadTargetForProduct(pack);
+        downloadUrl = target?.url || null;
       }
     }
 

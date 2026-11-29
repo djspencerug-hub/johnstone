@@ -34,6 +34,8 @@ interface LookupResponse {
     status: string;
     download_locked?: boolean;
     has_download_file?: boolean;
+    is_external_redirect?: boolean;
+    direct_redirect_url?: string | null;
     delivery_status?: string;
     download_url?: string | null;
     delivery_instructions?: string | null;
@@ -119,8 +121,6 @@ export function SupportPage() {
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const autoDownloadedRef = useRef<string | null>(null);
-  const whatsappAutoRef = useRef<string | null>(null);
-  const streamedLocallyRef = useRef(false);
   const sawPendingRef = useRef(false);
 
   const whatsappUrl = buildWhatsAppUrl(
@@ -177,7 +177,7 @@ export function SupportPage() {
           if (
             normalized === 'paid' &&
             !data.order.download_locked &&
-            data.order.download_url &&
+            (data.order.direct_redirect_url || data.order.download_url) &&
             data.order.has_download_file !== false
           ) {
             setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
@@ -211,9 +211,12 @@ export function SupportPage() {
     currentOrder &&
       currentStatus === 'paid' &&
       !currentOrder.download_locked &&
-      currentOrder.download_url,
+      (currentOrder.download_url || currentOrder.direct_redirect_url),
   );
   const hasDownloadFile = currentOrder?.has_download_file !== false;
+  const isDriveRedirect = Boolean(
+    currentOrder?.is_external_redirect || currentOrder?.direct_redirect_url,
+  );
 
   useEffect(() => {
     if (!activeLookupQuery) return;
@@ -249,8 +252,6 @@ export function SupportPage() {
     }
 
     autoDownloadedRef.current = null;
-    whatsappAutoRef.current = null;
-    streamedLocallyRef.current = false;
     sawPendingRef.current = false;
     setDownloadStage('locked');
     setDownloadError(null);
@@ -262,8 +263,6 @@ export function SupportPage() {
   const handleClearSaved = () => {
     clearPendingOrder();
     autoDownloadedRef.current = null;
-    whatsappAutoRef.current = null;
-    streamedLocallyRef.current = false;
     sawPendingRef.current = false;
     setOrderRef('');
     setEmail('');
@@ -275,122 +274,158 @@ export function SupportPage() {
     setDownloadError(null);
   };
 
-  const startDownloadForOrder = useCallback(async (downloadUrl: string, productName: string) => {
-    setDownloadError(null);
-    setDownloadStage('preparing');
-    setDownloadPercent(15);
-    setDownloadedBytes(0);
-    setTotalBytes(null);
-
-    try {
-      const sep = downloadUrl.includes('?') ? '&' : '?';
-      const metaRes = await fetch(`${downloadUrl}${sep}format=json`, {
-        cache: 'no-store',
-      });
-      const meta = (await metaRes.json().catch(() => ({}))) as {
-        downloadUrl?: string;
-        error?: string;
-      };
-
-      if (!metaRes.ok || !meta.downloadUrl) {
-        throw new Error(meta.error || 'Unable to prepare your secure download link.');
-      }
-
-      const targetUrl = meta.downloadUrl;
-      setDownloadStage('downloading');
-      setDownloadPercent(25);
+  const startDownloadForOrder = useCallback(
+    async (downloadUrl: string, productName: string, directRedirectUrl?: string | null) => {
+      setDownloadError(null);
+      setDownloadStage('preparing');
+      setDownloadPercent(15);
+      setDownloadedBytes(0);
+      setTotalBytes(null);
 
       try {
-        const fileRes = await fetch(targetUrl);
-        if (!fileRes.ok) {
-          throw new Error(`Download failed (${fileRes.status}).`);
-        }
-
-        const contentLengthHeader = fileRes.headers.get('content-length');
-        const expectedTotal = contentLengthHeader ? Number(contentLengthHeader) : null;
-        if (expectedTotal && Number.isFinite(expectedTotal) && expectedTotal > 0) {
-          setTotalBytes(expectedTotal);
-        }
-
-        const reader = fileRes.body?.getReader();
-        if (!reader) {
-          const blob = await fileRes.blob();
-          setDownloadedBytes(blob.size);
-          setTotalBytes(blob.size);
+        if (directRedirectUrl) {
           setDownloadPercent(100);
+          setDownloadStage('completed');
+          window.location.assign(directRedirectUrl);
+          return;
+        }
+
+        const sep = downloadUrl.includes('?') ? '&' : '?';
+        const metaRes = await fetch(`${downloadUrl}${sep}format=json`, {
+          cache: 'no-store',
+        });
+        const meta = (await metaRes.json().catch(() => ({}))) as {
+          downloadUrl?: string;
+          isExternalLink?: boolean;
+          error?: string;
+        };
+
+        if (!metaRes.ok || !meta.downloadUrl) {
+          throw new Error(meta.error || 'Unable to prepare your Google Drive / download link.');
+        }
+
+        const targetUrl = meta.downloadUrl;
+        let isCrossOriginExternal = Boolean(meta.isExternalLink);
+        if (!isCrossOriginExternal) {
+          try {
+            const parsedTarget = new URL(targetUrl, window.location.origin);
+            isCrossOriginExternal =
+              parsedTarget.origin !== window.location.origin &&
+              !parsedTarget.hostname.endsWith('.supabase.co');
+          } catch {
+            isCrossOriginExternal = false;
+          }
+        }
+
+        if (isCrossOriginExternal) {
+          setDownloadPercent(100);
+          setDownloadStage('completed');
+          window.location.assign(targetUrl);
+          return;
+        }
+
+        setDownloadStage('downloading');
+        setDownloadPercent(25);
+
+        try {
+          const fileRes = await fetch(targetUrl);
+          if (!fileRes.ok) {
+            throw new Error(`Download failed (${fileRes.status}).`);
+          }
+
+          const contentLengthHeader = fileRes.headers.get('content-length');
+          const expectedTotal = contentLengthHeader ? Number(contentLengthHeader) : null;
+          if (expectedTotal && Number.isFinite(expectedTotal) && expectedTotal > 0) {
+            setTotalBytes(expectedTotal);
+          }
+
+          const reader = fileRes.body?.getReader();
+          if (!reader) {
+            const blob = await fileRes.blob();
+            setDownloadedBytes(blob.size);
+            setTotalBytes(blob.size);
+            setDownloadPercent(100);
+            const blobUrl = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = blobUrl;
+            anchor.download = `${(productName || 'download').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+            setDownloadStage('completed');
+            return;
+          }
+
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.byteLength;
+              setDownloadedBytes(received);
+              if (expectedTotal && expectedTotal > 0) {
+                const pct = Math.min(99, Math.max(25, Math.round((received / expectedTotal) * 100)));
+                setDownloadPercent(pct);
+              } else {
+                setDownloadPercent((prev) => Math.min(92, prev + 8));
+              }
+            }
+          }
+
+          const blob = new Blob(chunks as BlobPart[], {
+            type: fileRes.headers.get('content-type') || 'application/octet-stream',
+          });
+          const urlPath = new URL(targetUrl).pathname;
+          const rawFilename =
+            urlPath.slice(urlPath.lastIndexOf('/') + 1) ||
+            `${productName || 'pack'}.zip`;
           const blobUrl = URL.createObjectURL(blob);
           const anchor = document.createElement('a');
           anchor.href = blobUrl;
-          anchor.download = `${(productName || 'download').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+          anchor.download = decodeURIComponent(rawFilename);
           document.body.appendChild(anchor);
           anchor.click();
           anchor.remove();
           window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
-          streamedLocallyRef.current = true;
+
+          setTotalBytes(received);
+          setDownloadPercent(100);
           setDownloadStage('completed');
-          return;
+        } catch {
+          setDownloadPercent(100);
+          setDownloadStage('completed');
+          window.location.assign(targetUrl);
         }
-
-        const chunks: Uint8Array[] = [];
-        let received = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            received += value.byteLength;
-            setDownloadedBytes(received);
-            if (expectedTotal && expectedTotal > 0) {
-              const pct = Math.min(99, Math.max(25, Math.round((received / expectedTotal) * 100)));
-              setDownloadPercent(pct);
-            } else {
-              setDownloadPercent((prev) => Math.min(92, prev + 8));
-            }
-          }
-        }
-
-        const blob = new Blob(chunks as BlobPart[], {
-          type: fileRes.headers.get('content-type') || 'application/octet-stream',
-        });
-        const urlPath = new URL(targetUrl).pathname;
-        const rawFilename =
-          urlPath.slice(urlPath.lastIndexOf('/') + 1) ||
-          `${productName || 'pack'}.zip`;
-        const blobUrl = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = blobUrl;
-        anchor.download = decodeURIComponent(rawFilename);
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
-
-        setTotalBytes(received);
-        setDownloadPercent(100);
-        streamedLocallyRef.current = true;
-        setDownloadStage('completed');
-      } catch {
-        streamedLocallyRef.current = false;
-        setDownloadPercent(100);
-        setDownloadStage('completed');
-        window.location.assign(downloadUrl);
+      } catch (err) {
+        setDownloadStage('error');
+        setDownloadPercent(0);
+        setDownloadError(
+          err instanceof Error ? err.message : 'Unable to start download. Please retry.',
+        );
       }
-    } catch (err) {
-      setDownloadStage('error');
-      setDownloadPercent(0);
-      setDownloadError(
-        err instanceof Error ? err.message : 'Unable to start download. Please retry.',
-      );
-    }
-  }, []);
+    },
+    [],
+  );
 
   const handleStartDownload = async () => {
-    if (!currentOrder?.download_url) return;
-    await startDownloadForOrder(currentOrder.download_url, currentOrder.product_name || 'pack');
+    if (!currentOrder?.download_url && !currentOrder?.direct_redirect_url) return;
+    await startDownloadForOrder(
+      currentOrder.download_url || '',
+      currentOrder.product_name || 'pack',
+      currentOrder.direct_redirect_url,
+    );
   };
 
   useEffect(() => {
-    if (!isVerifiedPaid || !hasDownloadFile || !currentOrder?.download_url || !currentOrder.order_reference) {
+    if (
+      !isVerifiedPaid ||
+      !hasDownloadFile ||
+      (!currentOrder?.download_url && !currentOrder?.direct_redirect_url) ||
+      !currentOrder?.order_reference
+    ) {
       return;
     }
 
@@ -417,11 +452,16 @@ export function SupportPage() {
     if (isPendingCheckoutMatch) {
       updatePendingOrder({ auto_downloaded_at: Date.now() });
     }
-    void startDownloadForOrder(currentOrder.download_url, currentOrder.product_name || 'pack');
+    void startDownloadForOrder(
+      currentOrder.download_url || '',
+      currentOrder.product_name || 'pack',
+      currentOrder.direct_redirect_url,
+    );
   }, [
     isVerifiedPaid,
     hasDownloadFile,
     currentOrder?.download_url,
+    currentOrder?.direct_redirect_url,
     currentOrder?.order_reference,
     currentOrder?.product_name,
     email,
@@ -440,48 +480,6 @@ export function SupportPage() {
         customer_phone: currentOrder.customer_phone || savedForWa?.customer_phone,
       })
     : '';
-
-  useEffect(() => {
-    if (!isVerifiedPaid || !currentOrder?.order_reference || !confirmedWhatsAppUrl) return;
-    const readyForWhatsApp =
-      !hasDownloadFile || (downloadStage === 'completed' && streamedLocallyRef.current);
-    if (!readyForWhatsApp) return;
-
-    const orderKey = currentOrder.order_reference;
-    if (whatsappAutoRef.current === orderKey) return;
-
-    const saved = loadPendingOrder();
-    const isPendingCheckoutMatch = Boolean(
-      saved &&
-        (saved.order_reference.toLowerCase() === orderKey.toLowerCase() ||
-          saved.email.toLowerCase() === email.trim().toLowerCase()),
-    );
-
-    if (saved?.whatsapp_triggered_at && !sawPendingRef.current) {
-      whatsappAutoRef.current = orderKey;
-      return;
-    }
-
-    if (!sawPendingRef.current && !isPendingCheckoutMatch) {
-      return;
-    }
-
-    whatsappAutoRef.current = orderKey;
-    if (isPendingCheckoutMatch) {
-      updatePendingOrder({ whatsapp_triggered_at: Date.now() });
-    }
-    const timer = window.setTimeout(() => {
-      window.location.assign(confirmedWhatsAppUrl);
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [
-    isVerifiedPaid,
-    hasDownloadFile,
-    downloadStage,
-    currentOrder?.order_reference,
-    confirmedWhatsAppUrl,
-    email,
-  ]);
 
   const overallProgressPercent =
     currentStatus === 'failed' || currentStatus === 'cancelled'
@@ -689,35 +687,50 @@ export function SupportPage() {
                 )}
               </div>
 
-              {isVerifiedPaid && currentOrder.download_url ? (
+              {isVerifiedPaid && (currentOrder.download_url || currentOrder.direct_redirect_url) ? (
                 <div className="space-y-3 border-t border-[#1D202C] pt-3">
                   {hasDownloadFile ? (
-                    <button
-                      type="button"
-                      onClick={handleStartDownload}
-                      disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
-                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
-                    >
-                      {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          <span>Downloading ({overallProgressPercent}%)</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-4 w-4" />
-                          <span>
-                            {downloadStage === 'completed'
-                              ? 'Download Files Again'
-                              : 'Download Files Now'}
-                          </span>
-                        </>
-                      )}
-                    </button>
+                    currentOrder.direct_redirect_url ? (
+                      <a
+                        href={currentOrder.direct_redirect_url}
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500"
+                      >
+                        <ExternalLink className="h-4 w-4" />
+                        <span>Open Google Drive Pack</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleStartDownload}
+                        disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
+                      >
+                        {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            <span>
+                              {isDriveRedirect
+                                ? 'Opening Google Drive...'
+                                : `Downloading (${overallProgressPercent}%)`}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-4 w-4" />
+                            <span>
+                              {downloadStage === 'completed'
+                                ? 'Download Files Again'
+                                : 'Download Files Now'}
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    )
                   ) : (
                     <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-                      Payment confirmed! Opening WhatsApp with your customer &amp; order details so
-                      we can deliver <strong>{currentOrder.product_name}</strong> right away.
+                      Payment confirmed! No Google Drive link has been attached to{' '}
+                      <strong>{currentOrder.product_name}</strong> yet — click the WhatsApp link
+                      below with your customer &amp; order details to receive your pack directly.
                     </div>
                   )}
 

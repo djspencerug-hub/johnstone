@@ -11,7 +11,6 @@ export interface SavedCheckoutOrder {
   created_at: number;
   opened_gateway_at?: number;
   auto_downloaded_at?: number;
-  whatsapp_triggered_at?: number;
 }
 
 const STORAGE_KEY = 'oms_pending_checkout_v1';
@@ -64,10 +63,6 @@ export function loadPendingOrder(): SavedCheckoutOrder | null {
         typeof parsed.opened_gateway_at === 'number' ? parsed.opened_gateway_at : undefined,
       auto_downloaded_at:
         typeof parsed.auto_downloaded_at === 'number' ? parsed.auto_downloaded_at : undefined,
-      whatsapp_triggered_at:
-        typeof parsed.whatsapp_triggered_at === 'number'
-          ? parsed.whatsapp_triggered_at
-          : undefined,
     };
   } catch {
     return null;

@@ -513,10 +513,18 @@ function getPrivilegedAdminClient(
   });
 }
 
-async function createSignedDownloadForProduct(
+function sanitizeDeliveryUrl(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withScheme = /^(drive|docs)\.google\.com\//i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  return sanitizeHttpUrl(withScheme);
+}
+
+async function resolveDownloadTargetForProduct(
   runtime: ReturnType<typeof createRuntimeClients>,
   product: Record<string, unknown>,
-): Promise<string | null> {
+): Promise<{ url: string; isExternalLink: boolean } | null> {
   const downloadPath =
     typeof product.download_path === 'string' ? product.download_path.trim() : '';
   if (downloadPath && runtime.adminSupabase) {
@@ -527,11 +535,11 @@ async function createSignedDownloadForProduct(
       .from(bucket)
       .createSignedUrl(objectPath, 900);
     if (!error && data?.signedUrl) {
-      return data.signedUrl;
+      return { url: data.signedUrl, isExternalLink: false };
     }
   }
-  const drive = typeof product.drive === 'string' ? sanitizeHttpUrl(product.drive) : '';
-  return drive || null;
+  const drive = typeof product.drive === 'string' ? sanitizeDeliveryUrl(product.drive) : '';
+  return drive ? { url: drive, isExternalLink: true } : null;
 }
 
 function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>) {
@@ -1408,6 +1416,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       let authorizedDownloadEndpoint: string | null = null;
       let deliveryInstructions: string | null = null;
       let hasDownloadFile = false;
+      let isExternalRedirect = false;
+      let directRedirectUrl: string | null = null;
 
       if (order.pack_id && (isPaid || !productName)) {
         const { data: product } = await runtime.adminSupabase
@@ -1424,10 +1434,14 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             if (typeof pRec.delivery_instructions === 'string') {
               deliveryInstructions = pRec.delivery_instructions;
             }
-            hasDownloadFile = Boolean(
-              (typeof pRec.download_path === 'string' && pRec.download_path.trim()) ||
-                (typeof pRec.drive === 'string' && sanitizeHttpUrl(pRec.drive)),
+            const hasStorageFile = Boolean(
+              typeof pRec.download_path === 'string' && pRec.download_path.trim(),
             );
+            const driveUrl =
+              typeof pRec.drive === 'string' ? sanitizeDeliveryUrl(pRec.drive) : '';
+            hasDownloadFile = hasStorageFile || Boolean(driveUrl);
+            isExternalRedirect = !hasStorageFile && Boolean(driveUrl);
+            directRedirectUrl = isExternalRedirect ? driveUrl : null;
           }
         }
       }
@@ -1448,6 +1462,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           status: isPaid ? 'paid' : String(order.status || 'pending').toLowerCase(),
           download_locked: !isPaid,
           has_download_file: hasDownloadFile,
+          is_external_redirect: isPaid ? isExternalRedirect : false,
+          direct_redirect_url: isPaid ? directRedirectUrl : null,
           delivery_status: isPaid
             ? String(order.delivery_status || 'unlocked_on_site')
             : String(order.delivery_status || 'pending'),
@@ -1563,12 +1579,12 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       return jsonResponse({ error: 'Purchased product record no longer exists.' }, 404);
     }
 
-    const signedUrl = await createSignedDownloadForProduct(runtime, product);
-    if (!signedUrl) {
+    const target = await resolveDownloadTargetForProduct(runtime, product);
+    if (!target) {
       return jsonResponse(
         {
           error:
-            'No downloadable file or delivery link has been uploaded for this product yet. Contact support.',
+            'No downloadable file or Google Drive link has been attached to this product yet. Contact support.',
         },
         404,
       );
@@ -1576,13 +1592,14 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
 
     if (url.searchParams.get('format') === 'json') {
       return jsonResponse({
-        downloadUrl: signedUrl,
+        downloadUrl: target.url,
+        isExternalLink: target.isExternalLink,
         expiresInSeconds: 900,
         deliveryInstructions: product.delivery_instructions || null,
       });
     }
 
-    return Response.redirect(signedUrl, 302);
+    return Response.redirect(target.url, 302);
   }
 
   // 7. Protected Admin Routes (/api/admin/*)
@@ -1967,7 +1984,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           .eq('id', order.pack_id)
           .single();
         if (pack) {
-          downloadUrl = await createSignedDownloadForProduct(runtime, pack);
+          const target = await resolveDownloadTargetForProduct(runtime, pack);
+          downloadUrl = target?.url || null;
         }
       }
 

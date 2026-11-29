@@ -42,6 +42,7 @@ function resolveRouteFromLocation(): SectionSlug {
     const pending = loadPendingOrder();
     if (
       pending?.opened_gateway_at &&
+      !pending.auto_downloaded_at &&
       Date.now() - pending.opened_gateway_at <= GATEWAY_RETURN_WINDOW_MS
     ) {
       return 'order-status';
