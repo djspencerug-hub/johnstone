@@ -13,6 +13,10 @@ export interface WorkerEnv {
   JJUMA_WEBHOOK_SECRET?: string;
   DOWNLOAD_TOKEN_SECRET?: string;
   ADMIN_EMAIL?: string;
+  WHATSAPP_ACCESS_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
+  WHATSAPP_NOTIFY_TO?: string;
+  WHATSAPP_WEBHOOK_URL?: string;
 }
 
 const SUPABASE_PROJECT_REF = 'uohlrkrrykqzzudsejmd';
@@ -174,6 +178,10 @@ function createRuntimeClients(env: WorkerEnv) {
     adminAllowlist,
     publicSupabase,
     adminSupabase,
+    whatsappAccessToken: (env.WHATSAPP_ACCESS_TOKEN || '').trim(),
+    whatsappPhoneNumberId: (env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
+    whatsappNotifyTo: (env.WHATSAPP_NOTIFY_TO || '').trim(),
+    whatsappWebhookUrl: (env.WHATSAPP_WEBHOOK_URL || '').trim(),
   };
 }
 
@@ -228,6 +236,147 @@ function isConfirmedPaidStatus(rawStatus: unknown): boolean {
     normalized === 'succeeded' ||
     normalized === 'confirmed'
   );
+}
+
+function sanitizePublicHttpsWebhookUrl(raw?: string | null): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host === '::1'
+    ) {
+      return '';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function notifyWhatsAppAfterPayment(
+  runtime: ReturnType<typeof createRuntimeClients>,
+  order: Record<string, unknown>,
+  productNameFallback?: string,
+): Promise<void> {
+  if (!runtime.adminSupabase || !order?.id) return;
+  const hasCloudApi = Boolean(runtime.whatsappAccessToken && runtime.whatsappPhoneNumberId);
+  const webhookTarget = sanitizePublicHttpsWebhookUrl(runtime.whatsappWebhookUrl);
+  if (!hasCloudApi && !webhookTarget) return;
+
+  try {
+    const { data: existingNotice } = await runtime.adminSupabase
+      .from('payment_events')
+      .select('id')
+      .eq('order_id', order.id)
+      .eq('event_type', 'whatsapp.notified')
+      .limit(1);
+    if (existingNotice && existingNotice.length > 0) return;
+
+    let recipient = runtime.whatsappNotifyTo.replace(/[^0-9]/g, '');
+    if (!recipient) {
+      const { data: waRow } = await runtime.adminSupabase
+        .from('store_settings')
+        .select('value')
+        .eq('key', 'whatsapp')
+        .maybeSingle();
+      recipient = String(waRow?.value || '256760831353').replace(/[^0-9]/g, '');
+    }
+    if (!recipient) recipient = '256760831353';
+
+    const ref = String(order.order_reference || order.jjuma_transaction_id || order.id);
+    const productName = String(order.product_name || productNameFallback || 'Digital Pack').trim();
+    const amount = Number(order.amount || 0);
+    const currency = String(order.currency || 'UGX').trim().toUpperCase();
+    const customerName = String(order.customer_name || 'Customer').trim();
+    const customerEmail = String(order.customer_email || '').trim();
+    const customerPhone = String(order.customer_phone || '').trim();
+
+    const messageText = [
+      '*One Music Store — Payment Confirmed*',
+      `Order Ref: ${ref}`,
+      `Product: ${productName}`,
+      `Amount: ${currency} ${amount.toLocaleString('en-US')}`,
+      `Customer: ${customerName}`,
+      customerEmail ? `Email: ${customerEmail}` : '',
+      customerPhone ? `Phone: ${customerPhone}` : '',
+      'Status: PAID',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let delivered = false;
+    let detail = '';
+
+    if (hasCloudApi) {
+      const waRes = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(runtime.whatsappPhoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${runtime.whatsappAccessToken}`,
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: recipient,
+            type: 'text',
+            text: { preview_url: false, body: messageText },
+          }),
+        },
+      );
+      delivered = waRes.ok;
+      detail = `Cloud API HTTP ${waRes.status} -> ${recipient}`;
+    } else if (webhookTarget) {
+      const relayRes = await fetch(webhookTarget, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'payment.whatsapp_notify',
+          to: recipient,
+          message: messageText,
+          order: {
+            order_reference: ref,
+            product_name: productName,
+            amount,
+            currency,
+            customer_name: customerName,
+            customer_email: customerEmail,
+            customer_phone: customerPhone,
+            status: 'paid',
+          },
+        }),
+      });
+      delivered = relayRes.ok;
+      detail = `Webhook relay HTTP ${relayRes.status} -> ${recipient}`;
+    }
+
+    await runtime.adminSupabase
+      .from('payment_events')
+      .insert({
+        order_id: order.id,
+        jjuma_transaction_id: order.jjuma_transaction_id ? String(order.jjuma_transaction_id) : null,
+        event_type: delivered ? 'whatsapp.notified' : 'whatsapp.failed',
+        processing_status: delivered ? 'sent' : 'failed',
+        diagnostic_info: detail,
+      })
+      .then(() => undefined, () => undefined);
+  } catch (err) {
+    await runtime.adminSupabase
+      .from('payment_events')
+      .insert({
+        order_id: order.id,
+        event_type: 'whatsapp.failed',
+        processing_status: 'error',
+        diagnostic_info: err instanceof Error ? err.message : 'WhatsApp notification error',
+      })
+      .then(() => undefined, () => undefined);
+  }
 }
 
 async function signDownloadToken(
@@ -705,6 +854,14 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         diagnostic_info: `Order ${order.order_reference || order.id} set to ${nextStatus}`,
       })
       .then(() => undefined, () => undefined);
+
+    if (nextStatus === 'paid') {
+      await notifyWhatsAppAfterPayment(runtime, {
+        ...order,
+        status: 'paid',
+        jjuma_transaction_id: txId || order.jjuma_transaction_id,
+      });
+    }
 
     return jsonResponse({ ok: true, status: nextStatus, deliveryStatus });
   }
@@ -1278,6 +1435,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (isPaid) {
         const dlToken = await signDownloadToken(runtime.downloadTokenSecret, resolvedRef, email, 900);
         authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
+        await notifyWhatsAppAfterPayment(runtime, order, productName || undefined);
       }
 
       return jsonResponse({
@@ -1295,6 +1453,9 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             : String(order.delivery_status || 'pending'),
           download_url: authorizedDownloadEndpoint,
           delivery_instructions: isPaid ? deliveryInstructions : null,
+          customer_name: isPaid ? String(order.customer_name || '') : undefined,
+          customer_email: isPaid ? String(order.customer_email || email) : undefined,
+          customer_phone: isPaid ? String(order.customer_phone || '') : undefined,
           created_at: order.created_at,
         },
       });

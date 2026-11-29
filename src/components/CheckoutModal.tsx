@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Loader2,
   Lock,
+  MessageCircle,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -19,7 +20,11 @@ import {
   savePendingOrder,
   updatePendingOrder,
 } from '../lib/pendingOrder';
-import { buildWhatsAppUrl, parsePriceInfo } from '../lib/supabase';
+import {
+  buildPaymentConfirmedWhatsAppUrl,
+  buildWhatsAppUrl,
+  parsePriceInfo,
+} from '../lib/supabase';
 import type { CheckoutResult, Product } from '../types/store';
 
 interface CheckoutModalProps {
@@ -43,6 +48,11 @@ interface OrderLookupStatus {
   hasDownloadFile: boolean;
   downloadUrl: string | null;
   deliveryInstructions: string | null;
+  amount?: number;
+  currency?: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerPhone?: string;
 }
 
 function formatBytes(bytes: number): string {
@@ -80,6 +90,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const autoDownloadedRef = useRef<string | null>(null);
+  const whatsappAutoRef = useRef<string | null>(null);
+  const streamedLocallyRef = useRef(false);
 
   useEffect(() => {
     setError(null);
@@ -91,6 +103,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     setTotalBytes(null);
     setDownloadError(null);
     autoDownloadedRef.current = null;
+    whatsappAutoRef.current = null;
+    streamedLocallyRef.current = false;
 
     if (!product?.id) {
       setResult(null);
@@ -107,6 +121,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
       saved.payment_url
     ) {
       setCustomerEmail(saved.email);
+      if (saved.customer_name) setCustomerName(saved.customer_name);
+      if (saved.customer_phone) setCustomerPhone(saved.customer_phone);
       setResult({
         success: true,
         order_reference: saved.order_reference,
@@ -119,6 +135,9 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         hasDownloadFile: true,
         downloadUrl: null,
         deliveryInstructions: null,
+        customerName: saved.customer_name,
+        customerEmail: saved.email,
+        customerPhone: saved.customer_phone,
       });
     } else {
       setResult(null);
@@ -147,11 +166,16 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           error?: string;
           order?: {
             order_reference?: string;
+            amount?: number;
+            currency?: string;
             status?: string;
             download_locked?: boolean;
             has_download_file?: boolean;
             download_url?: string | null;
             delivery_instructions?: string | null;
+            customer_name?: string;
+            customer_email?: string;
+            customer_phone?: string;
           };
         };
 
@@ -182,11 +206,18 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           hasDownloadFile: hasFile,
           downloadUrl: body.order.download_url || null,
           deliveryInstructions: body.order.delivery_instructions || null,
+          amount: typeof body.order.amount === 'number' ? body.order.amount : undefined,
+          currency: body.order.currency || undefined,
+          customerName: body.order.customer_name || undefined,
+          customerEmail: body.order.customer_email || undefined,
+          customerPhone: body.order.customer_phone || undefined,
         };
         setOrderLookup(nextLookup);
         updatePendingOrder({
           order_reference: resolvedOrderRef,
           status: normalizedStatus,
+          ...(body.order.customer_name ? { customer_name: body.order.customer_name } : {}),
+          ...(body.order.customer_phone ? { customer_phone: body.order.customer_phone } : {}),
         });
 
         if (!locked && nextLookup.downloadUrl) {
@@ -249,12 +280,13 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     checkOrderProgress,
   ]);
 
-  if (!product) return null;
-
-  const priceInfo = parsePriceInfo(product.price, product.usd_price);
+  const priceInfo = product
+    ? parsePriceInfo(product.price, product.usd_price)
+    : { currency: 'UGX' as const, amount: null, formatted: 'Price on request', hasPrice: false };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!product) return;
     setError(null);
     setStatusFeedback(null);
 
@@ -290,6 +322,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         savePendingOrder({
           order_reference: data.order_reference,
           email: customerEmail.trim(),
+          customer_name: customerName.trim(),
+          customer_phone: customerPhone.trim(),
           product_id: product.id,
           product_name: product.name,
           payment_url: data.payment_url,
@@ -306,9 +340,16 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         hasDownloadFile: true,
         downloadUrl: null,
         deliveryInstructions: null,
+        amount: priceInfo.amount ?? undefined,
+        currency: priceInfo.currency,
+        customerName: customerName.trim(),
+        customerEmail: customerEmail.trim(),
+        customerPhone: customerPhone.trim(),
       });
       setDownloadStage('locked');
       autoDownloadedRef.current = null;
+      whatsappAutoRef.current = null;
+      streamedLocallyRef.current = false;
     } catch (err) {
       setError(
         err instanceof Error
@@ -323,6 +364,8 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   const handleResetOrder = () => {
     clearPendingOrder();
     autoDownloadedRef.current = null;
+    whatsappAutoRef.current = null;
+    streamedLocallyRef.current = false;
     setResult(null);
     setOrderLookup(null);
     setStatusFeedback(null);
@@ -381,6 +424,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           anchor.click();
           anchor.remove();
           window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+          streamedLocallyRef.current = true;
           setDownloadStage('completed');
           return;
         }
@@ -419,10 +463,12 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
         setTotalBytes(received);
         setDownloadPercent(100);
+        streamedLocallyRef.current = true;
         setDownloadStage('completed');
       } catch {
         // Cross-origin external delivery links (e.g. Google Drive) do not allow JS byte streaming;
         // trigger direct browser download navigation and mark handoff complete.
+        streamedLocallyRef.current = false;
         setDownloadPercent(100);
         setDownloadStage('completed');
         window.location.assign(downloadUrl);
@@ -437,12 +483,13 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   }, []);
 
   const handleStartDownload = async () => {
-    if (!orderLookup?.downloadUrl) return;
+    if (!orderLookup?.downloadUrl || !product) return;
     await startDownload(orderLookup.downloadUrl, product.name);
   };
 
   useEffect(() => {
     if (
+      !product?.name ||
       !result?.order_reference ||
       !orderLookup ||
       orderLookup.status !== 'paid' ||
@@ -463,17 +510,50 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     autoDownloadedRef.current = result.order_reference;
     updatePendingOrder({ auto_downloaded_at: Date.now() });
     void startDownload(orderLookup.downloadUrl, product.name);
-  }, [result?.order_reference, orderLookup, product.name, startDownload]);
-
-  const whatsappContact = buildWhatsAppUrl(
-    settings.whatsapp,
-    `Hello One Music Store, I want to order "${product.name}" (${priceInfo.formatted}).`,
-  );
+  }, [product?.name, result?.order_reference, orderLookup, startDownload]);
 
   const currentPaymentStatus: OrderPaymentState = orderLookup?.status || 'pending';
   const isPaidUnlocked =
     currentPaymentStatus === 'paid' && !orderLookup?.downloadLocked && Boolean(orderLookup?.downloadUrl);
   const hasDownloadFile = orderLookup?.hasDownloadFile !== false;
+
+  const confirmedWhatsAppUrl = buildPaymentConfirmedWhatsAppUrl(settings.whatsapp, {
+    order_reference: result?.order_reference,
+    product_name: product?.name || '',
+    amount: orderLookup?.amount ?? priceInfo.amount,
+    currency: orderLookup?.currency ?? priceInfo.currency,
+    customer_name: orderLookup?.customerName || customerName,
+    customer_email: orderLookup?.customerEmail || customerEmail,
+    customer_phone: orderLookup?.customerPhone || customerPhone,
+  });
+
+  useEffect(() => {
+    if (!product || !isPaidUnlocked || !result?.order_reference) return;
+    const readyForWhatsApp =
+      !hasDownloadFile || (downloadStage === 'completed' && streamedLocallyRef.current);
+    if (!readyForWhatsApp) return;
+
+    const saved = loadPendingOrder();
+    if (saved?.whatsapp_triggered_at) {
+      whatsappAutoRef.current = result.order_reference;
+      return;
+    }
+    if (whatsappAutoRef.current === result.order_reference) return;
+
+    whatsappAutoRef.current = result.order_reference;
+    updatePendingOrder({ whatsapp_triggered_at: Date.now() });
+    const timer = window.setTimeout(() => {
+      window.location.assign(confirmedWhatsAppUrl);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [product, isPaidUnlocked, hasDownloadFile, downloadStage, result?.order_reference, confirmedWhatsAppUrl]);
+
+  if (!product) return null;
+
+  const whatsappContact = buildWhatsAppUrl(
+    settings.whatsapp,
+    `Hello One Music Store, I want to order "${product.name}" (${priceInfo.formatted}).`,
+  );
 
   const overallProgressPercent =
     currentPaymentStatus === 'failed' || currentPaymentStatus === 'cancelled'
@@ -655,50 +735,47 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
             </div>
 
             {isPaidUnlocked ? (
-              hasDownloadFile ? (
-                <button
-                  type="button"
-                  onClick={handleStartDownload}
-                  disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
-                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
-                >
-                  {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Downloading ({overallProgressPercent}%)</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="h-4 w-4" />
-                      <span>
-                        {downloadStage === 'completed'
-                          ? 'Download Files Again'
-                          : 'Download Files Now'}
-                      </span>
-                    </>
-                  )}
-                </button>
-              ) : (
-                <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-                  <p>
-                    Payment confirmed! No download link has been attached to{' '}
-                    <strong>{product.name}</strong> yet. Message One Music Store on WhatsApp with
-                    your order reference for instant delivery.
-                  </p>
-                  <a
-                    href={buildWhatsAppUrl(
-                      settings.whatsapp,
-                      `Hello One Music Store, my payment is confirmed for "${product.name}" (Ref: ${result.order_reference || ''}). Please send my download link.`,
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              <div className="space-y-2.5">
+                {hasDownloadFile ? (
+                  <button
+                    type="button"
+                    onClick={handleStartDownload}
+                    disabled={downloadStage === 'preparing' || downloadStage === 'downloading'}
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
                   >
-                    <span>Get File via WhatsApp</span>
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                </div>
-              )
+                    {downloadStage === 'preparing' || downloadStage === 'downloading' ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Downloading ({overallProgressPercent}%)</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-4 w-4" />
+                        <span>
+                          {downloadStage === 'completed'
+                            ? 'Download Files Again'
+                            : 'Download Files Now'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                    Payment confirmed! Opening WhatsApp with your customer &amp; order details so we
+                    can deliver <strong>{product.name}</strong> right away.
+                  </div>
+                )}
+
+                <a
+                  href={confirmedWhatsAppUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                >
+                  <MessageCircle className="h-4 w-4 text-emerald-400" />
+                  <span>Send Payment &amp; Customer Details on WhatsApp</span>
+                </a>
+              </div>
             ) : (
               <>
                 <a

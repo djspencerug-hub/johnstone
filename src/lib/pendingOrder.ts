@@ -1,6 +1,8 @@
 export interface SavedCheckoutOrder {
   order_reference: string;
   email: string;
+  customer_name?: string;
+  customer_phone?: string;
   product_id: string;
   product_name: string;
   payment_url: string;
@@ -9,6 +11,7 @@ export interface SavedCheckoutOrder {
   created_at: number;
   opened_gateway_at?: number;
   auto_downloaded_at?: number;
+  whatsapp_triggered_at?: number;
 }
 
 const STORAGE_KEY = 'oms_pending_checkout_v1';
@@ -47,6 +50,9 @@ export function loadPendingOrder(): SavedCheckoutOrder | null {
     return {
       order_reference: parsed.order_reference.trim(),
       email: parsed.email.trim(),
+      customer_name: typeof parsed.customer_name === 'string' ? parsed.customer_name.trim() : undefined,
+      customer_phone:
+        typeof parsed.customer_phone === 'string' ? parsed.customer_phone.trim() : undefined,
       product_id: typeof parsed.product_id === 'string' ? parsed.product_id : '',
       product_name: typeof parsed.product_name === 'string' ? parsed.product_name : 'Digital Pack',
       payment_url: typeof parsed.payment_url === 'string' ? parsed.payment_url : '',
@@ -58,6 +64,10 @@ export function loadPendingOrder(): SavedCheckoutOrder | null {
         typeof parsed.opened_gateway_at === 'number' ? parsed.opened_gateway_at : undefined,
       auto_downloaded_at:
         typeof parsed.auto_downloaded_at === 'number' ? parsed.auto_downloaded_at : undefined,
+      whatsapp_triggered_at:
+        typeof parsed.whatsapp_triggered_at === 'number'
+          ? parsed.whatsapp_triggered_at
+          : undefined,
     };
   } catch {
     return null;

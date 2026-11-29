@@ -185,6 +185,41 @@ export function buildWhatsAppUrl(number: string, message: string): string {
   return `https://wa.me/${clean}?text=${encodeURIComponent(message)}`;
 }
 
+export function buildPaymentConfirmedWhatsAppUrl(
+  number: string,
+  order: {
+    order_reference?: string | null;
+    product_name?: string | null;
+    amount?: number | string | null;
+    currency?: string | null;
+    customer_name?: string | null;
+    customer_email?: string | null;
+    customer_phone?: string | null;
+  },
+): string {
+  const amountNum = Number(order.amount ?? 0);
+  const currency = String(order.currency || 'UGX').trim().toUpperCase();
+  const formattedAmount =
+    Number.isFinite(amountNum) && amountNum > 0
+      ? currency === 'USD'
+        ? `$${amountNum.toLocaleString('en-US')}`
+        : `${currency} ${amountNum.toLocaleString('en-US')}`
+      : '';
+
+  const lines = [
+    'Hello One Music Store, my payment is confirmed!',
+    '',
+    order.order_reference ? `Order Ref: ${order.order_reference}` : '',
+    order.product_name ? `Product: ${order.product_name}` : '',
+    formattedAmount ? `Amount: ${formattedAmount}` : '',
+    order.customer_name ? `Customer Name: ${order.customer_name}` : '',
+    order.customer_email ? `Email: ${order.customer_email}` : '',
+    order.customer_phone ? `Phone: ${order.customer_phone}` : '',
+  ].filter((line, idx) => idx === 1 || Boolean(line));
+
+  return buildWhatsAppUrl(number, lines.join('\n'));
+}
+
 export function matchesProductSearch(
   product: Pick<Product, 'name' | 'category'>,
   rawQuery: string,

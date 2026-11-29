@@ -18,7 +18,11 @@ import {
   loadPendingOrder,
   updatePendingOrder,
 } from '../lib/pendingOrder';
-import { buildWhatsAppUrl, DEFAULT_SUPPORT_EMAIL } from '../lib/supabase';
+import {
+  buildPaymentConfirmedWhatsAppUrl,
+  buildWhatsAppUrl,
+  DEFAULT_SUPPORT_EMAIL,
+} from '../lib/supabase';
 
 interface LookupResponse {
   found: boolean;
@@ -33,6 +37,9 @@ interface LookupResponse {
     delivery_status?: string;
     download_url?: string | null;
     delivery_instructions?: string | null;
+    customer_name?: string;
+    customer_email?: string;
+    customer_phone?: string;
     created_at: string;
   };
   error?: string;
@@ -112,6 +119,8 @@ export function SupportPage() {
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const autoDownloadedRef = useRef<string | null>(null);
+  const whatsappAutoRef = useRef<string | null>(null);
+  const streamedLocallyRef = useRef(false);
   const sawPendingRef = useRef(false);
 
   const whatsappUrl = buildWhatsAppUrl(
@@ -240,6 +249,8 @@ export function SupportPage() {
     }
 
     autoDownloadedRef.current = null;
+    whatsappAutoRef.current = null;
+    streamedLocallyRef.current = false;
     sawPendingRef.current = false;
     setDownloadStage('locked');
     setDownloadError(null);
@@ -251,6 +262,8 @@ export function SupportPage() {
   const handleClearSaved = () => {
     clearPendingOrder();
     autoDownloadedRef.current = null;
+    whatsappAutoRef.current = null;
+    streamedLocallyRef.current = false;
     sawPendingRef.current = false;
     setOrderRef('');
     setEmail('');
@@ -313,6 +326,7 @@ export function SupportPage() {
           anchor.click();
           anchor.remove();
           window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+          streamedLocallyRef.current = true;
           setDownloadStage('completed');
           return;
         }
@@ -353,8 +367,10 @@ export function SupportPage() {
 
         setTotalBytes(received);
         setDownloadPercent(100);
+        streamedLocallyRef.current = true;
         setDownloadStage('completed');
       } catch {
+        streamedLocallyRef.current = false;
         setDownloadPercent(100);
         setDownloadStage('completed');
         window.location.assign(downloadUrl);
@@ -410,6 +426,61 @@ export function SupportPage() {
     currentOrder?.product_name,
     email,
     startDownloadForOrder,
+  ]);
+
+  const savedForWa = loadPendingOrder();
+  const confirmedWhatsAppUrl = currentOrder
+    ? buildPaymentConfirmedWhatsAppUrl(settings.whatsapp, {
+        order_reference: currentOrder.order_reference,
+        product_name: currentOrder.product_name,
+        amount: currentOrder.amount,
+        currency: currentOrder.currency,
+        customer_name: currentOrder.customer_name || savedForWa?.customer_name,
+        customer_email: currentOrder.customer_email || email.trim(),
+        customer_phone: currentOrder.customer_phone || savedForWa?.customer_phone,
+      })
+    : '';
+
+  useEffect(() => {
+    if (!isVerifiedPaid || !currentOrder?.order_reference || !confirmedWhatsAppUrl) return;
+    const readyForWhatsApp =
+      !hasDownloadFile || (downloadStage === 'completed' && streamedLocallyRef.current);
+    if (!readyForWhatsApp) return;
+
+    const orderKey = currentOrder.order_reference;
+    if (whatsappAutoRef.current === orderKey) return;
+
+    const saved = loadPendingOrder();
+    const isPendingCheckoutMatch = Boolean(
+      saved &&
+        (saved.order_reference.toLowerCase() === orderKey.toLowerCase() ||
+          saved.email.toLowerCase() === email.trim().toLowerCase()),
+    );
+
+    if (saved?.whatsapp_triggered_at && !sawPendingRef.current) {
+      whatsappAutoRef.current = orderKey;
+      return;
+    }
+
+    if (!sawPendingRef.current && !isPendingCheckoutMatch) {
+      return;
+    }
+
+    whatsappAutoRef.current = orderKey;
+    if (isPendingCheckoutMatch) {
+      updatePendingOrder({ whatsapp_triggered_at: Date.now() });
+    }
+    const timer = window.setTimeout(() => {
+      window.location.assign(confirmedWhatsAppUrl);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    isVerifiedPaid,
+    hasDownloadFile,
+    downloadStage,
+    currentOrder?.order_reference,
+    confirmedWhatsAppUrl,
+    email,
   ]);
 
   const overallProgressPercent =
@@ -644,25 +715,22 @@ export function SupportPage() {
                       )}
                     </button>
                   ) : (
-                    <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-                      <p>
-                        Payment confirmed! No download link has been attached to{' '}
-                        <strong>{currentOrder.product_name}</strong> yet. Message One Music Store on
-                        WhatsApp with your order reference for instant delivery.
-                      </p>
-                      <a
-                        href={buildWhatsAppUrl(
-                          settings.whatsapp,
-                          `Hello One Music Store, my payment is confirmed for "${currentOrder.product_name}" (Ref: ${currentOrder.order_reference}). Please send my download link.`,
-                        )}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
-                      >
-                        <span>Get File via WhatsApp</span>
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                      Payment confirmed! Opening WhatsApp with your customer &amp; order details so
+                      we can deliver <strong>{currentOrder.product_name}</strong> right away.
                     </div>
+                  )}
+
+                  {confirmedWhatsAppUrl && (
+                    <a
+                      href={confirmedWhatsAppUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                    >
+                      <MessageCircle className="h-4 w-4 text-emerald-400" />
+                      <span>Send Payment &amp; Customer Details on WhatsApp</span>
+                    </a>
                   )}
 
                   {currentOrder.delivery_instructions && (

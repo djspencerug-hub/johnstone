@@ -12,6 +12,7 @@ import {
   EyeOff,
   Loader2,
   LogOut,
+  MessageCircle,
   Mic2,
   Monitor,
   Plus,
@@ -27,6 +28,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import {
   SUPABASE_PROJECT_REF,
+  buildWhatsAppUrl,
   isDjDropsProduct,
   isDjSoftwareProduct,
   isMusicLibraryProduct,
@@ -1254,21 +1256,37 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                           {order.delivery_status || 'pending'}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          {order.status === 'paid' && (
-                            <button
-                              type="button"
-                              disabled={retryingOrderId === order.id}
-                              onClick={() => handleRetryDelivery(order)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A2F3F] bg-[#171922] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60"
-                            >
-                              {retryingOrderId === order.id ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Send className="h-3 w-3" />
-                              )}
-                              <span>Get Download Link</span>
-                            </button>
-                          )}
+                          <div className="inline-flex items-center justify-end gap-2">
+                            {order.customer_phone && (
+                              <a
+                                href={buildWhatsAppUrl(
+                                  order.customer_phone,
+                                  `Hello ${order.customer_name || 'DJ'}, this is One Music Store confirming your order ${order.order_reference || order.id.slice(0, 8)} for "${order.product_name || 'Digital Pack'}" (${order.currency || 'UGX'} ${Number(order.amount || 0).toLocaleString('en-US')}) — Status: ${String(order.status || '').toUpperCase()}.`,
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                              >
+                                <MessageCircle className="h-3 w-3" />
+                                <span>WhatsApp</span>
+                              </a>
+                            )}
+                            {order.status === 'paid' && (
+                              <button
+                                type="button"
+                                disabled={retryingOrderId === order.id}
+                                onClick={() => handleRetryDelivery(order)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A2F3F] bg-[#171922] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60"
+                              >
+                                {retryingOrderId === order.id ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Send className="h-3 w-3" />
+                                )}
+                                <span>Get Download Link</span>
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

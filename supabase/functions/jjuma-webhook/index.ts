@@ -9,6 +9,10 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const JJUMA_WEBHOOK_SECRET = Deno.env.get('JJUMA_WEBHOOK_SECRET') ?? '';
+const WHATSAPP_ACCESS_TOKEN = (Deno.env.get('WHATSAPP_ACCESS_TOKEN') ?? '').trim();
+const WHATSAPP_PHONE_NUMBER_ID = (Deno.env.get('WHATSAPP_PHONE_NUMBER_ID') ?? '').trim();
+const WHATSAPP_NOTIFY_TO = (Deno.env.get('WHATSAPP_NOTIFY_TO') ?? '').trim();
+const WHATSAPP_WEBHOOK_URL = (Deno.env.get('WHATSAPP_WEBHOOK_URL') ?? '').trim();
 const MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
 
 function timingSafeEqualHex(a: string, b: string): boolean {
@@ -294,6 +298,93 @@ Deno.serve(async (req) => {
     processing_status: `processed_${nextStatus}`,
     diagnostic_info: `Order ${order.id} updated to ${nextStatus}`,
   });
+
+  if (nextStatus === 'paid' && (WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID || WHATSAPP_WEBHOOK_URL.startsWith('https://'))) {
+    try {
+      const { data: alreadyNotified } = await supabase
+        .from('payment_events')
+        .select('id')
+        .eq('order_id', order.id)
+        .eq('event_type', 'whatsapp.notified')
+        .limit(1);
+      if (!alreadyNotified || alreadyNotified.length === 0) {
+        let recipient = WHATSAPP_NOTIFY_TO.replace(/[^0-9]/g, '');
+        if (!recipient) {
+          const { data: waRow } = await supabase
+            .from('store_settings')
+            .select('value')
+            .eq('key', 'whatsapp')
+            .maybeSingle();
+          recipient = String(waRow?.value || '256760831353').replace(/[^0-9]/g, '');
+        }
+        const ref = String(order.order_reference || txId || order.id);
+        const msg = [
+          '*One Music Store — Payment Confirmed*',
+          `Order Ref: ${ref}`,
+          `Product: ${String(order.product_name || 'Digital Pack')}`,
+          `Amount: ${currency} ${Number(order.amount || amount).toLocaleString('en-US')}`,
+          `Customer: ${String(order.customer_name || 'Customer')}`,
+          order.customer_email ? `Email: ${String(order.customer_email)}` : '',
+          order.customer_phone ? `Phone: ${String(order.customer_phone)}` : '',
+          'Status: PAID',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        let delivered = false;
+        if (WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID) {
+          const r = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(WHATSAPP_PHONE_NUMBER_ID)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: recipient,
+                type: 'text',
+                text: { preview_url: false, body: msg },
+              }),
+            },
+          );
+          delivered = r.ok;
+        } else if (WHATSAPP_WEBHOOK_URL.startsWith('https://')) {
+          const r = await fetch(WHATSAPP_WEBHOOK_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              event: 'payment.whatsapp_notify',
+              to: recipient,
+              message: msg,
+              order: {
+                order_reference: ref,
+                product_name: order.product_name || 'Digital Pack',
+                amount: order.amount || amount,
+                currency,
+                customer_name: order.customer_name || '',
+                customer_email: order.customer_email || '',
+                customer_phone: order.customer_phone || '',
+                status: 'paid',
+              },
+            }),
+          });
+          delivered = r.ok;
+        }
+
+        await supabase.from('payment_events').insert({
+          order_id: order.id,
+          jjuma_transaction_id: txId || null,
+          event_type: delivered ? 'whatsapp.notified' : 'whatsapp.failed',
+          processing_status: delivered ? 'sent' : 'failed',
+          diagnostic_info: `WhatsApp -> ${recipient}`,
+        });
+      }
+    } catch {
+      // do not fail webhook acknowledgement on WhatsApp transport errors
+    }
+  }
 
   return Response.json({ ok: true, status: nextStatus });
 });
