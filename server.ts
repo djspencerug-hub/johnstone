@@ -5,6 +5,11 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
+import {
+  buildPaymentCapabilities,
+  detectCountryFromRequest,
+  type JjumaGatewayMetadata,
+} from './src/lib/jjumaCapabilities.ts';
 
 dotenv.config();
 
@@ -490,8 +495,83 @@ function parseTimestampMs(rawTs: string): number | null {
   return num < 1e12 ? num * 1000 : num;
 }
 
+const CAPABILITIES_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedJjumaMeta: {
+  data: JjumaGatewayMetadata | null;
+  source: 'live' | 'fallback';
+  fetchedAt: number;
+} | null = null;
+
+async function getLiveJjumaGatewayMetadata(): Promise<{
+  metadata: JjumaGatewayMetadata | null;
+  source: 'live' | 'fallback';
+}> {
+  if (cachedJjumaMeta && Date.now() - cachedJjumaMeta.fetchedAt < CAPABILITIES_CACHE_TTL_MS) {
+    return { metadata: cachedJjumaMeta.data, source: cachedJjumaMeta.source };
+  }
+
+  if (!adminSupabase) {
+    return { metadata: null, source: 'fallback' };
+  }
+
+  try {
+    const { data: rows } = await adminSupabase
+      .from('payment_orders')
+      .select('jjuma_transaction_id')
+      .ilike('jjuma_transaction_id', 'TXN-%')
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    const txId = String(rows?.[0]?.jjuma_transaction_id || '').trim();
+    if (!/^TXN-[A-Za-z0-9_-]+$/i.test(txId)) {
+      return { metadata: null, source: 'fallback' };
+    }
+
+    const res = await fetch(`https://api.jjuma.com/api/pay/${encodeURIComponent(txId)}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (!res.ok) {
+      return { metadata: cachedJjumaMeta?.data || null, source: cachedJjumaMeta?.source || 'fallback' };
+    }
+
+    const body = (await res.json().catch(() => null)) as JjumaGatewayMetadata | null;
+    if (body && Array.isArray(body.currency_options) && body.currency_options.length > 0) {
+      cachedJjumaMeta = { data: body, source: 'live', fetchedAt: Date.now() };
+      return { metadata: body, source: 'live' };
+    }
+  } catch {
+    // keep conservative fallback on network timeout
+  }
+
+  return { metadata: cachedJjumaMeta?.data || null, source: cachedJjumaMeta?.source || 'fallback' };
+}
+
+function isSensitiveDotfilePath(rawPath: string): boolean {
+  const lower = rawPath.toLowerCase();
+  return (
+    lower === '/.env' ||
+    lower.startsWith('/.env.') ||
+    lower.includes('/.env') ||
+    lower === '/.dev.vars' ||
+    lower.startsWith('/.dev.vars.') ||
+    lower === '/.git' ||
+    lower.startsWith('/.git/')
+  );
+}
+
 async function startServer() {
   const app = express();
+
+  // Defense-in-depth: never expose dotfiles (.env*, .dev.vars*, .git*) via Express, Vite, or SPA fallback
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (isSensitiveDotfilePath(req.path)) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    next();
+  });
 
   // Enforce noindex, nofollow & no-store headers on /admin routes
   app.use(['/admin', '/admin.html'], (_req: Request, res: Response, next: NextFunction) => {
@@ -936,6 +1016,27 @@ async function startServer() {
     });
   });
 
+  app.get('/api/payment-capabilities', async (req: Request, res: Response) => {
+    const tzHint = typeof req.query.tz === 'string' ? req.query.tz : undefined;
+    const detectedHint = typeof req.query.detected === 'string' ? req.query.detected : undefined;
+    const detectedCountry = detectCountryFromRequest(
+      undefined,
+      (name) => req.get(name),
+      tzHint,
+      detectedHint,
+    );
+    const explicitCountry = typeof req.query.country === 'string' ? req.query.country : undefined;
+    const { metadata, source } = await getLiveJjumaGatewayMetadata();
+    const capabilities = buildPaymentCapabilities({
+      detectedCountry,
+      selectedCountry: explicitCountry,
+      gatewayMetadata: metadata,
+      gatewaySource: source,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(capabilities);
+  });
+
   // Public Storefront Catalog Fallback (strictly public columns, published = true only)
   app.get('/api/products', async (_req: Request, res: Response) => {
     const PUBLIC_EXTENDED =
@@ -1036,12 +1137,15 @@ async function startServer() {
   // Authoritative Server-Side Checkout
   app.post('/api/checkout', async (req: Request, res: Response) => {
     try {
-      const { packId, customerName, customerEmail, customerPhone } = req.body as {
-        packId?: string;
-        customerName?: string;
-        customerEmail?: string;
-        customerPhone?: string;
-      };
+      const { packId, customerName, customerEmail, customerPhone, paymentMethod, countryCode } =
+        req.body as {
+          packId?: string;
+          customerName?: string;
+          customerEmail?: string;
+          customerPhone?: string;
+          paymentMethod?: string;
+          countryCode?: string;
+        };
 
       if (!packId || !customerName?.trim() || !customerEmail?.trim() || !customerPhone?.trim()) {
         res.status(400).json({
@@ -1057,6 +1161,29 @@ async function startServer() {
           error: 'Please enter a valid email address.',
         });
         return;
+      }
+
+      if (paymentMethod || countryCode) {
+        const detected = detectCountryFromRequest(undefined, (name) => req.get(name));
+        const { metadata, source } = await getLiveJjumaGatewayMetadata();
+        const caps = buildPaymentCapabilities({
+          detectedCountry: detected,
+          selectedCountry: countryCode,
+          gatewayMetadata: metadata,
+          gatewaySource: source,
+        });
+        if (
+          !caps.checkoutAvailable ||
+          (paymentMethod && !caps.methods.some((m) => m.id === paymentMethod))
+        ) {
+          res.status(400).json({
+            success: false,
+            error:
+              caps.notice ||
+              'The selected payment method is not currently supported by JJuma Pay for this country.',
+          });
+          return;
+        }
       }
 
       let pack: Record<string, unknown> | null = null;

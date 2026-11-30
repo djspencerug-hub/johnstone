@@ -35,7 +35,7 @@ export function Navbar({ currentRoute, onNavigate }: NavbarProps) {
     e.preventDefault();
     setMobileOpen(false);
 
-    if (currentRoute === 'support' || currentRoute === 'order-status') {
+    if (currentRoute === 'support' || currentRoute === 'order-status' || currentRoute === 'checkout') {
       onNavigate('home');
       window.setTimeout(() => {
         document.getElementById('catalog-results')?.scrollIntoView({ behavior: 'smooth' });

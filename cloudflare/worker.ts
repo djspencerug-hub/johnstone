@@ -1,4 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
+import {
+  buildPaymentCapabilities,
+  detectCountryFromRequest,
+  type JjumaGatewayMetadata,
+} from '../src/lib/jjumaCapabilities.ts';
 
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -571,6 +576,74 @@ function applyAdminHeaders(res: Response): Response {
   });
 }
 
+const CAPABILITIES_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedJjumaMeta: {
+  data: JjumaGatewayMetadata | null;
+  source: 'live' | 'fallback';
+  fetchedAt: number;
+} | null = null;
+
+async function getLiveJjumaGatewayMetadata(
+  runtime: ReturnType<typeof createRuntimeClients>,
+): Promise<{
+  metadata: JjumaGatewayMetadata | null;
+  source: 'live' | 'fallback';
+}> {
+  if (cachedJjumaMeta && Date.now() - cachedJjumaMeta.fetchedAt < CAPABILITIES_CACHE_TTL_MS) {
+    return { metadata: cachedJjumaMeta.data, source: cachedJjumaMeta.source };
+  }
+
+  if (!runtime.adminSupabase) {
+    return { metadata: null, source: 'fallback' };
+  }
+
+  try {
+    const { data: rows } = await runtime.adminSupabase
+      .from('payment_orders')
+      .select('jjuma_transaction_id')
+      .ilike('jjuma_transaction_id', 'TXN-%')
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    const txId = String(rows?.[0]?.jjuma_transaction_id || '').trim();
+    if (!/^TXN-[A-Za-z0-9_-]+$/i.test(txId)) {
+      return { metadata: null, source: 'fallback' };
+    }
+
+    const res = await fetch(`https://api.jjuma.com/api/pay/${encodeURIComponent(txId)}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (!res.ok) {
+      return { metadata: cachedJjumaMeta?.data || null, source: cachedJjumaMeta?.source || 'fallback' };
+    }
+
+    const body = (await res.json().catch(() => null)) as JjumaGatewayMetadata | null;
+    if (body && Array.isArray(body.currency_options) && body.currency_options.length > 0) {
+      cachedJjumaMeta = { data: body, source: 'live', fetchedAt: Date.now() };
+      return { metadata: body, source: 'live' };
+    }
+  } catch {
+    // keep conservative fallback on network timeout
+  }
+
+  return { metadata: cachedJjumaMeta?.data || null, source: cachedJjumaMeta?.source || 'fallback' };
+}
+
+function isSensitiveDotfilePath(rawPath: string): boolean {
+  const lower = rawPath.toLowerCase();
+  return (
+    lower === '/.env' ||
+    lower.startsWith('/.env.') ||
+    lower.includes('/.env') ||
+    lower === '/.dev.vars' ||
+    lower.startsWith('/.dev.vars.') ||
+    lower === '/.git' ||
+    lower.startsWith('/.git/')
+  );
+}
+
 async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
   const url = new URL(request.url);
   const pathname = url.pathname;
@@ -886,6 +959,27 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
     });
   }
 
+  // 2b. Live Country & JJuma Pay Payment Capabilities
+  if (pathname === '/api/payment-capabilities' && method === 'GET') {
+    const tzHint = url.searchParams.get('tz');
+    const detectedHint = url.searchParams.get('detected');
+    const detectedCountry = detectCountryFromRequest(
+      undefined,
+      (name) => request.headers.get(name),
+      tzHint,
+      detectedHint,
+    );
+    const explicitCountry = url.searchParams.get('country');
+    const { metadata, source } = await getLiveJjumaGatewayMetadata(runtime);
+    const capabilities = buildPaymentCapabilities({
+      detectedCountry,
+      selectedCountry: explicitCountry,
+      gatewayMetadata: metadata,
+      gatewaySource: source,
+    });
+    return jsonResponse(capabilities);
+  }
+
   // 3. Public catalog fallback
   if (pathname === '/api/products' && method === 'GET') {
     const PUBLIC_EXTENDED =
@@ -954,14 +1048,15 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
   // 4. Authoritative Server-Side Checkout
   if (pathname === '/api/checkout' && method === 'POST') {
     try {
-      const { packId, customerName, customerEmail, customerPhone } = (await request
-        .json()
-        .catch(() => ({}))) as {
-        packId?: string;
-        customerName?: string;
-        customerEmail?: string;
-        customerPhone?: string;
-      };
+      const { packId, customerName, customerEmail, customerPhone, paymentMethod, countryCode } =
+        (await request.json().catch(() => ({}))) as {
+          packId?: string;
+          customerName?: string;
+          customerEmail?: string;
+          customerPhone?: string;
+          paymentMethod?: string;
+          countryCode?: string;
+        };
 
       if (!packId || !customerName?.trim() || !customerEmail?.trim() || !customerPhone?.trim()) {
         return jsonResponse(
@@ -978,6 +1073,31 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           { success: false, error: 'Please enter a valid email address.' },
           400,
         );
+      }
+
+      if (paymentMethod || countryCode) {
+        const detected = detectCountryFromRequest(undefined, (name) => request.headers.get(name));
+        const { metadata, source } = await getLiveJjumaGatewayMetadata(runtime);
+        const caps = buildPaymentCapabilities({
+          detectedCountry: detected,
+          selectedCountry: countryCode,
+          gatewayMetadata: metadata,
+          gatewaySource: source,
+        });
+        if (
+          !caps.checkoutAvailable ||
+          (paymentMethod && !caps.methods.some((m) => m.id === paymentMethod))
+        ) {
+          return jsonResponse(
+            {
+              success: false,
+              error:
+                caps.notice ||
+                'The selected payment method is not currently supported by JJuma Pay for this country.',
+            },
+            400,
+          );
+        }
       }
 
       let pack: Record<string, unknown> | null = null;
@@ -2081,6 +2201,13 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname;
     const isAdminPath = pathname === '/admin' || pathname === '/admin.html';
+
+    if (isSensitiveDotfilePath(pathname)) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
 
     if (pathname.startsWith('/api/')) {
       return handleApi(request, env);

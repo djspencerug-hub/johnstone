@@ -3,6 +3,7 @@ export type SectionSlug =
   | 'dj-drops'
   | 'music-library'
   | 'dj-software'
+  | 'checkout'
   | 'support'
   | 'order-status'
   | 'admin';
@@ -93,6 +94,8 @@ export interface CheckoutPayload {
   customerName: string;
   customerEmail: string;
   customerPhone: string;
+  paymentMethod?: string;
+  countryCode?: string;
 }
 
 export interface CheckoutResult {

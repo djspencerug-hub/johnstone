@@ -11,6 +11,7 @@ import { MusicLibraryPage } from './pages/MusicLibraryPage';
 import { DjSoftwarePage } from './pages/DjSoftwarePage';
 import { SupportPage } from './pages/SupportPage';
 import { AdminPage } from './pages/AdminPage';
+import { CheckoutPage } from './pages/CheckoutPage';
 import { loadPendingOrder } from './lib/pendingOrder';
 import type { Product, SectionSlug } from './types/store';
 
@@ -25,6 +26,7 @@ function resolveRouteFromLocation(): SectionSlug {
   if (path === '/dj-drops' || hash === '#dj-drops') return 'dj-drops';
   if (path === '/music-library' || hash === '#music-library') return 'music-library';
   if (path === '/dj-software' || path === '/softwares' || hash === '#softwares') return 'dj-software';
+  if (path === '/checkout') return 'checkout';
   if (path === '/order-status') return 'order-status';
   if (path === '/support' || hash === '#contact') return 'support';
   if (path === '/admin' || path === '/admin.html') return 'admin';
@@ -57,6 +59,7 @@ const ROUTE_TITLES: Record<SectionSlug, string> = {
   'dj-drops': 'DJ Drops & Voiceovers — One Music Store by One Spencer',
   'music-library': 'Music Library — One Music Store by One Spencer',
   'dj-software': 'DJ Software — One Music Store by One Spencer',
+  checkout: 'Secure Checkout — One Music Store by One Spencer',
   support: 'Support & Order Lookup — One Music Store by One Spencer',
   'order-status': 'Order Confirmation & Downloads — One Music Store by One Spencer',
   admin: 'Admin Dashboard — One Music Store',
@@ -67,6 +70,7 @@ const ROUTE_PATHS: Record<SectionSlug, string> = {
   'dj-drops': '/dj-drops',
   'music-library': '/music-library',
   'dj-software': '/dj-software',
+  checkout: '/checkout',
   support: '/support',
   'order-status': '/order-status',
   admin: '/admin',
@@ -85,6 +89,14 @@ function StoreShell() {
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
+
+  const handleOrderProduct = useCallback(
+    (product: Product) => {
+      setCheckoutProduct(product);
+      navigate('checkout', `pack=${encodeURIComponent(product.id)}`);
+    },
+    [navigate],
+  );
 
   useEffect(() => {
     document.title = ROUTE_TITLES[route];
@@ -107,20 +119,26 @@ function StoreShell() {
 
   return (
     <div className="flex min-h-screen flex-col bg-[#09090B] text-zinc-100">
-      <Navbar currentRoute={route === 'order-status' ? 'support' : route} onNavigate={navigate} />
+      <Navbar
+        currentRoute={
+          route === 'order-status' ? 'support' : route === 'checkout' ? 'music-library' : route
+        }
+        onNavigate={navigate}
+      />
 
       <main className="flex-1 pb-12">
-        {route === 'home' && (
-          <HomePage onNavigate={navigate} onOrder={(p) => setCheckoutProduct(p)} />
-        )}
+        {route === 'home' && <HomePage onNavigate={navigate} onOrder={handleOrderProduct} />}
         {route === 'dj-drops' && (
-          <DjDropsPage onNavigate={navigate} onOrder={(p) => setCheckoutProduct(p)} />
+          <DjDropsPage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'music-library' && (
-          <MusicLibraryPage onNavigate={navigate} onOrder={(p) => setCheckoutProduct(p)} />
+          <MusicLibraryPage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'dj-software' && (
-          <DjSoftwarePage onNavigate={navigate} onOrder={(p) => setCheckoutProduct(p)} />
+          <DjSoftwarePage onNavigate={navigate} onOrder={handleOrderProduct} />
+        )}
+        {route === 'checkout' && (
+          <CheckoutPage initialProduct={checkoutProduct} onNavigate={navigate} />
         )}
         {(route === 'support' || route === 'order-status') && <SupportPage />}
         {route === 'admin' && <AdminPage onBackToStore={() => navigate('home')} />}
@@ -129,7 +147,7 @@ function StoreShell() {
       <Footer onNavigate={navigate} />
       <AudioPlayerBar />
       <CheckoutModal
-        product={checkoutProduct}
+        product={null}
         onClose={() => setCheckoutProduct(null)}
         onViewOrder={(orderRef) => {
           setCheckoutProduct(null);
