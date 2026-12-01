@@ -1075,6 +1075,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         );
       }
 
+      let resolvedCapabilitiesCurrency: string | null = null;
       if (paymentMethod || countryCode) {
         const detected = detectCountryFromRequest(undefined, (name) => request.headers.get(name));
         const { metadata, source } = await getLiveJjumaGatewayMetadata(runtime);
@@ -1098,6 +1099,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             400,
           );
         }
+        resolvedCapabilitiesCurrency = caps.currency;
       }
 
       let pack: Record<string, unknown> | null = null;
@@ -1224,110 +1226,92 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         return generatedRef;
       };
 
-      if (price.currency === 'UGX') {
-        try {
-          const fnRes = await fetch(`${runtime.supabaseUrl}/functions/v1/bright-service`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: runtime.supabaseAnonKey,
-              Authorization: `Bearer ${runtime.supabaseAnonKey}`,
-            },
-            body: JSON.stringify({
-              pack_id: pack.id,
-              customer_name: customerName.trim(),
-              customer_email: normalizedEmail,
-              customer_phone: customerPhone.trim(),
-              return_url: `${requestOrigin}/order-status`,
-            }),
-          });
-
-          const fnBody = (await fnRes.json().catch(() => ({}))) as {
-            success?: boolean;
-            payment_url?: string;
-            order_reference?: string;
-            order_id?: string;
-            error?: string;
-            message?: string;
-          };
-
-          if (fnRes.ok && fnBody.success && fnBody.payment_url) {
-            return jsonResponse({
-              success: true,
-              mode: 'jjuma_session',
-              payment_url: fnBody.payment_url,
-              order_reference: fnBody.order_reference || fnBody.order_id || generatedRef,
-              status: 'pending',
-            });
-          }
-
-          const fallbackLink = sanitizeHttpUrl(
-            typeof pack.order_link === 'string' ? pack.order_link : '',
-          );
-          if (fallbackLink && runtime.adminSupabase) {
-            const createdRef = await insertTrackedOrder();
-            return jsonResponse({
-              success: true,
-              mode: 'payment_link',
-              payment_url: fallbackLink,
-              order_reference: createdRef,
-              status: 'pending',
-            });
-          }
-
-          return jsonResponse(
-            {
-              success: false,
-              error:
-                fnBody.error ||
-                fnBody.message ||
-                'Unable to initialize JJuma payment session. Ensure bright-service or SUPABASE_SERVICE_ROLE_KEY is configured.',
-            },
-            502,
-          );
-        } catch {
-          return jsonResponse(
-            {
-              success: false,
-              error: 'Could not reach the JJuma payment gateway. Please try again shortly.',
-            },
-            502,
-          );
-        }
-      }
-
-      const directLink = sanitizeHttpUrl(
-        typeof pack.order_link === 'string' ? pack.order_link : '',
-      );
-      if (directLink) {
-        if (!runtime.adminSupabase) {
-          return jsonResponse(
-            {
-              success: false,
-              error:
-                'Tracked order creation requires SUPABASE_SERVICE_ROLE_KEY on the server so payment can be verified before unlocking downloads.',
-            },
-            503,
-          );
-        }
-
-        const createdRef = await insertTrackedOrder();
-        return jsonResponse({
-          success: true,
-          mode: 'payment_link',
-          payment_url: directLink,
-          order_reference: createdRef,
-          status: 'pending',
+      const checkoutCurrency = resolvedCapabilitiesCurrency || price.currency;
+      try {
+        const fnRes = await fetch(`${runtime.supabaseUrl}/functions/v1/bright-service`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: runtime.supabaseAnonKey,
+            Authorization: `Bearer ${runtime.supabaseAnonKey}`,
+          },
+          body: JSON.stringify({
+            pack_id: pack.id,
+            customer_name: customerName.trim(),
+            customer_email: normalizedEmail,
+            customer_phone: customerPhone.trim(),
+            currency: checkoutCurrency,
+            ...(paymentMethod ? { payment_method: paymentMethod } : {}),
+            return_url: `${requestOrigin}/order-status`,
+          }),
         });
-      }
 
-      return jsonResponse(
-        {
-          success: false,
-          error: 'Online checkout requires a valid UGX price or configured JJuma payment link.',
-        },
-        400,
-      );
+        const fnBody = (await fnRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          payment_url?: string;
+          order_reference?: string;
+          order_id?: string;
+          error?: string;
+          message?: string;
+        };
+
+        if (fnRes.ok && fnBody.success && fnBody.payment_url) {
+          return jsonResponse({
+            success: true,
+            mode: 'jjuma_session',
+            payment_url: fnBody.payment_url,
+            order_reference: fnBody.order_reference || fnBody.order_id || generatedRef,
+            status: 'pending',
+          });
+        }
+
+        const fallbackLink = sanitizeHttpUrl(
+          typeof pack.order_link === 'string' ? pack.order_link : '',
+        );
+        if (fallbackLink && runtime.adminSupabase) {
+          const createdRef = await insertTrackedOrder();
+          return jsonResponse({
+            success: true,
+            mode: 'payment_link',
+            payment_url: fallbackLink,
+            order_reference: createdRef,
+            status: 'pending',
+          });
+        }
+
+        return jsonResponse(
+          {
+            success: false,
+            error:
+              fnBody.error ||
+              fnBody.message ||
+              'Unable to initialize JJuma payment session. Ensure bright-service or SUPABASE_SERVICE_ROLE_KEY is configured.',
+          },
+          502,
+        );
+      } catch {
+        const directLink = sanitizeHttpUrl(
+          typeof pack.order_link === 'string' ? pack.order_link : '',
+        );
+        if (directLink && runtime.adminSupabase) {
+          const createdRef = await insertTrackedOrder();
+          return jsonResponse({
+            success: true,
+            mode: 'payment_link',
+            payment_url: directLink,
+            order_reference: createdRef,
+            status: 'pending',
+          });
+        }
+
+        return jsonResponse(
+          {
+            success: false,
+            error: 'Could not reach the JJuma payment gateway. Please try again shortly.',
+          },
+          502,
+        );
+      }
     } catch (err) {
       return jsonResponse(
         {

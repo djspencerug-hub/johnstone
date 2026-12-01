@@ -1,120 +1,452 @@
-// Supabase Edge Function: bright-service
-// Authoritative checkout session creator for One Music Store.
-
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const JJUMA_PUBLIC_KEY = Deno.env.get('JJUMA_PUBLIC_KEY') ?? '';
+import { createClient } from "npm:@supabase/supabase-js@2";
 
 const ALLOWED_ORIGINS = new Set([
-  'https://onespencer.com.de',
-  'https://www.onespencer.com.de',
+  "https://onespencer.com.de",
+  "https://www.onespencer.com.de",
 ]);
 
-function corsHeaders(origin: string | null) {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://onespencer.com.de';
+function buildCorsHeaders(origin: string | null) {
+  const allowedOrigin =
+    origin && ALLOWED_ORIGINS.has(origin) ? origin : "https://onespencer.com.de";
   return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    "Access-Control-Allow-Origin": allowedOrigin,
+    "Access-Control-Allow-Headers":
+      "authorization, x-client-info, apikey, content-type",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
   };
 }
 
-Deno.serve(async (req) => {
-  const origin = req.headers.get('origin');
-  const headers = corsHeaders(origin);
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF",
+  "CLP",
+  "DJF",
+  "GNF",
+  "JPY",
+  "KMF",
+  "KRW",
+  "MGA",
+  "PYG",
+  "RWF",
+  "UGX",
+  "VND",
+  "VUV",
+  "XAF",
+  "XOF",
+  "XPF",
+]);
 
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 200, headers });
+const SYMBOL_TO_CURRENCY: Array<[RegExp, string]> = [
+  [/\bUGX\b|USh/i, "UGX"],
+  [/\bKES\b|KSh/i, "KES"],
+  [/\bTZS\b|TSh/i, "TZS"],
+  [/\bRWF\b|FRw/i, "RWF"],
+  [/\bGHS\b|GH₵/i, "GHS"],
+  [/\bNGN\b|₦/i, "NGN"],
+  [/\bZAR\b/i, "ZAR"],
+  [/\bUSD\b|\$|US\$/i, "USD"],
+  [/\bEUR\b|€/i, "EUR"],
+  [/\bGBP\b|£/i, "GBP"],
+];
+
+function roundForCurrency(value: number, currency: string): number {
+  if (ZERO_DECIMAL_CURRENCIES.has(currency)) {
+    return Math.round(value);
+  }
+  return Math.round(value * 100) / 100;
+}
+
+function normalizeCurrencyCode(raw?: unknown): string | null {
+  const clean = String(raw ?? "").trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(clean) ? clean : null;
+}
+
+function parseStoredPrice(
+  rawValue?: unknown,
+  fallbackCurrency = "UGX",
+): { amount: number; currency: string } | null {
+  const raw = String(rawValue ?? "").trim();
+  if (!raw) return null;
+
+  let detectedCurrency: string | null = null;
+  for (const [pattern, code] of SYMBOL_TO_CURRENCY) {
+    if (pattern.test(raw)) {
+      detectedCurrency = code;
+      break;
+    }
+  }
+
+  if (!detectedCurrency) {
+    const isoMatch = raw.match(/\b([A-Z]{3})\b/);
+    if (isoMatch?.[1]) {
+      detectedCurrency = isoMatch[1];
+    }
+  }
+
+  const currency = detectedCurrency || fallbackCurrency;
+  const cleanedNumeric = raw.replace(/,/g, "").replace(/[^\d.]/g, "");
+  const numericAmount = cleanedNumeric ? Number(cleanedNumeric) : NaN;
+
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    return null;
+  }
+
+  const amount = roundForCurrency(numericAmount, currency);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return null;
+  }
+
+  return { amount, currency };
+}
+
+async function convertAmountServerSide(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+): Promise<number | null> {
+  if (fromCurrency === toCurrency) {
+    return roundForCurrency(amount, toCurrency);
   }
 
   try {
-    const { pack_id, customer_name, customer_email, customer_phone } = await req.json();
-    if (!pack_id || !customer_email || !customer_name) {
-      return Response.json({ success: false, error: 'Missing required fields' }, { status: 400, headers });
+    const res = await fetch(
+      `https://open.er-api.com/v6/latest/${encodeURIComponent(fromCurrency)}`,
+      {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(3500),
+      },
+    );
+    if (!res.ok) return null;
+
+    const json = (await res.json().catch(() => ({}))) as {
+      result?: string;
+      rates?: Record<string, number>;
+    };
+    const rate = json?.rates?.[toCurrency];
+    if (!Number.isFinite(rate) || !rate || rate <= 0) {
+      return null;
     }
 
-    const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-    const { data: pack, error: packErr } = await supabase
-      .from('music_packs')
-      .select('*')
-      .eq('id', pack_id)
-      .eq('published', true)
-      .single();
+    const converted = roundForCurrency(amount * rate, toCurrency);
+    return Number.isFinite(converted) && converted > 0 ? converted : null;
+  } catch {
+    return null;
+  }
+}
 
-    if (packErr || !pack) {
-      return Response.json({ success: false, error: 'Product not found' }, { status: 404, headers });
+function sanitizeReturnUrl(raw?: unknown): string {
+  const fallback = "https://onespencer.com.de/";
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    const u = new URL(raw.trim());
+    if (
+      u.protocol === "https:" &&
+      (u.hostname === "onespencer.com.de" || u.hostname === "www.onespencer.com.de")
+    ) {
+      return u.toString();
+    }
+  } catch {
+    // keep fallback
+  }
+  return fallback;
+}
+
+Deno.serve(async (req) => {
+  const corsHeaders = buildCorsHeaders(req.headers.get("origin"));
+
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+
+  const respond = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json",
+      },
+    });
+
+  if (req.method !== "POST") {
+    return respond({ error: "POST required" }, 405);
+  }
+
+  try {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const jjumaKey = Deno.env.get("JJUMA_PUBLIC_KEY");
+
+    if (!supabaseUrl || !serviceKey || !jjumaKey) {
+      throw new Error("Required server secrets are missing.");
     }
 
-    const numericAmount = Math.round(Number(String(pack.price || '').replace(/[^0-9.]/g, '')));
-    if (!numericAmount || numericAmount <= 0) {
-      return Response.json({ success: false, error: 'Invalid authoritative product price' }, { status: 400, headers });
-    }
+    const db = createClient(supabaseUrl, serviceKey);
+    const body = await req.json();
 
-    const generatedRef = `OMS-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-    const normalizedEmail = String(customer_email).trim().toLowerCase();
-    let finalOrderRef = generatedRef;
+    const {
+      pack_id,
+      customer_name,
+      customer_email,
+      customer_phone,
+      currency: rawRequestedCurrency,
+      payment_method,
+      return_url,
+    } = body;
 
-    const fullInsert = await supabase
-      .from('payment_orders')
-      .insert({
-        order_reference: generatedRef,
-        pack_id: pack.id,
-        product_name: pack.name,
-        customer_name: String(customer_name).trim(),
-        customer_email: normalizedEmail,
-        customer_phone: String(customer_phone || '').trim(),
-        amount: numericAmount,
-        currency: 'UGX',
-        status: 'pending',
-        delivery_status: 'pending',
-      })
-      .select('id, order_reference')
-      .maybeSingle();
-
-    if (fullInsert.error && /order_reference|delivery_status|column/i.test(fullInsert.error.message)) {
-      const coreInsert = await supabase
-        .from('payment_orders')
-        .insert({
-          pack_id: pack.id,
-          product_name: pack.name,
-          customer_name: String(customer_name).trim(),
-          customer_email: normalizedEmail,
-          customer_phone: String(customer_phone || '').trim(),
-          amount: numericAmount,
-          currency: 'UGX',
-          status: 'pending',
-        })
-        .select('id')
-        .maybeSingle();
-      if (coreInsert.data?.id) {
-        finalOrderRef = String(coreInsert.data.id);
-      }
-    } else if (fullInsert.data) {
-      finalOrderRef = String(fullInsert.data.order_reference || fullInsert.data.id || generatedRef);
-    }
-
-    if (pack.order_link) {
-      return Response.json(
-        {
-          success: true,
-          payment_url: pack.order_link,
-          order_reference: finalOrderRef,
-          public_key_configured: Boolean(JJUMA_PUBLIC_KEY),
-        },
-        { headers },
+    if (
+      !pack_id ||
+      typeof customer_name !== "string" ||
+      !customer_name.trim()
+    ) {
+      return respond(
+        { error: "Music pack ID and customer name are required." },
+        400,
       );
     }
 
-    return Response.json(
-      { success: false, error: 'No JJuma checkout link or API endpoint configured for this pack.' },
-      { status: 400, headers },
+    if (
+      rawRequestedCurrency !== undefined &&
+      rawRequestedCurrency !== null &&
+      String(rawRequestedCurrency).trim() !== "" &&
+      !normalizeCurrencyCode(rawRequestedCurrency)
+    ) {
+      return respond(
+        { error: "Currency must be a valid 3-letter ISO code (e.g. UGX, USD, KES)." },
+        400,
+      );
+    }
+
+    const requestedCurrency = normalizeCurrencyCode(rawRequestedCurrency);
+
+    let pack: Record<string, unknown> | null = null;
+    let packError: { message?: string } | null = null;
+
+    const fullPackLookup = await db
+      .from("music_packs")
+      .select("id, name, price, usd_price, published")
+      .eq("id", pack_id)
+      .eq("published", true)
+      .single();
+
+    if (!fullPackLookup.error && fullPackLookup.data) {
+      pack = fullPackLookup.data as Record<string, unknown>;
+    } else if (fullPackLookup.error && /usd_price|column/i.test(fullPackLookup.error.message)) {
+      const legacyLookup = await db
+        .from("music_packs")
+        .select("id, name, price, published")
+        .eq("id", pack_id)
+        .eq("published", true)
+        .single();
+      pack = (legacyLookup.data as Record<string, unknown> | null) || null;
+      packError = legacyLookup.error;
+    } else {
+      packError = fullPackLookup.error;
+    }
+
+    if (packError || !pack) {
+      return respond({ error: "Music pack not found." }, 404);
+    }
+
+    const primaryPrice = parseStoredPrice(pack.price, "UGX");
+    const usdFallbackPrice = parseStoredPrice(pack.usd_price, "USD");
+    const basePrice = primaryPrice || usdFallbackPrice;
+
+    if (!basePrice) {
+      return respond(
+        { error: "This pack does not have a valid checkout price configured." },
+        400,
+      );
+    }
+
+    let finalCurrency = basePrice.currency;
+    let finalAmount = basePrice.amount;
+
+    if (requestedCurrency) {
+      if (requestedCurrency === "USD" && usdFallbackPrice) {
+        finalCurrency = "USD";
+        finalAmount = usdFallbackPrice.amount;
+      } else if (primaryPrice && requestedCurrency === primaryPrice.currency) {
+        finalCurrency = primaryPrice.currency;
+        finalAmount = primaryPrice.amount;
+      } else if (requestedCurrency !== basePrice.currency) {
+        const converted = await convertAmountServerSide(
+          basePrice.amount,
+          basePrice.currency,
+          requestedCurrency,
+        );
+        if (!converted) {
+          return respond(
+            {
+              error: `Could not convert ${basePrice.currency} price to ${requestedCurrency}.`,
+            },
+            400,
+          );
+        }
+        finalCurrency = requestedCurrency;
+        finalAmount = converted;
+      }
+    }
+
+    const { data: order, error: orderError } = await db
+      .from("payment_orders")
+      .insert({
+        pack_id: pack.id,
+        pack_name: pack.name,
+        amount: finalAmount,
+        currency: finalCurrency,
+        customer_name: customer_name.trim(),
+        customer_email: customer_email || null,
+        customer_phone: customer_phone || null,
+      })
+      .select("id")
+      .single();
+
+    if (orderError || !order) {
+      console.error("Order save failed:", orderError);
+      throw new Error("Could not save the order.");
+    }
+
+    const safeReturnUrl = sanitizeReturnUrl(return_url);
+    const cleanMethod =
+      typeof payment_method === "string" && payment_method.trim()
+        ? payment_method.trim().toLowerCase()
+        : undefined;
+
+    const buildJjumaPayload = (amt: number, curr: string) =>
+      JSON.stringify({
+        amount: amt,
+        currency: curr,
+        description: `One Music Store - ${pack!.name}`,
+        customer_name: customer_name.trim(),
+        customer_email: customer_email || undefined,
+        customer_phone: customer_phone || undefined,
+        return_url: safeReturnUrl,
+        external_order_id: order.id,
+        metadata: {
+          order_id: order.id,
+          pack_id: pack!.id,
+          ...(cleanMethod ? { payment_method: cleanMethod } : {}),
+        },
+      });
+
+    let paymentResponse = await fetch(
+      "https://api.jjuma.com/api/v1/payments/create",
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${jjumaKey}`,
+          "Content-Type": "application/json",
+        },
+        body: buildJjumaPayload(finalAmount, finalCurrency),
+      },
     );
-  } catch (err) {
-    return Response.json(
-      { success: false, error: err instanceof Error ? err.message : 'Checkout error' },
-      { status: 500, headers },
+
+    let result = await paymentResponse.json();
+    let payment = result?.data;
+    let paymentUrl = payment?.payment_url;
+    let transactionId = payment?.transaction_id;
+
+    // If JJuma rejects a converted currency directly at /payments/create, fall back to the pack's base currency
+    if (
+      (!paymentResponse.ok ||
+        result?.status !== "success" ||
+        !paymentUrl ||
+        !transactionId) &&
+      finalCurrency !== basePrice.currency
+    ) {
+      const retryResponse = await fetch(
+        "https://api.jjuma.com/api/v1/payments/create",
+        {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${jjumaKey}`,
+            "Content-Type": "application/json",
+          },
+          body: buildJjumaPayload(basePrice.amount, basePrice.currency),
+        },
+      );
+      const retryResult = await retryResponse.json();
+      if (
+        retryResponse.ok &&
+        retryResult?.status === "success" &&
+        retryResult?.data?.payment_url &&
+        retryResult?.data?.transaction_id
+      ) {
+        paymentResponse = retryResponse;
+        result = retryResult;
+        payment = retryResult.data;
+        paymentUrl = retryResult.data.payment_url;
+        transactionId = retryResult.data.transaction_id;
+        finalCurrency = basePrice.currency;
+        finalAmount = basePrice.amount;
+        await db
+          .from("payment_orders")
+          .update({ amount: finalAmount, currency: finalCurrency })
+          .eq("id", order.id);
+      }
+    }
+
+    if (
+      !paymentResponse.ok ||
+      result?.status !== "success" ||
+      !paymentUrl ||
+      !transactionId
+    ) {
+      console.error("JJuma payment creation failed:", result);
+
+      await db
+        .from("payment_orders")
+        .update({ status: "payment_creation_failed" })
+        .eq("id", order.id);
+
+      return respond(
+        {
+          error: "JJuma could not create the payment.",
+          details:
+            result?.message ||
+            result?.error ||
+            "Check the JJuma API response.",
+        },
+        502,
+      );
+    }
+
+    const { error: updateError } = await db
+      .from("payment_orders")
+      .update({
+        jjuma_transaction_id: transactionId,
+        payment_url: paymentUrl,
+      })
+      .eq("id", order.id);
+
+    if (updateError) {
+      console.error("Could not save payment details:", updateError);
+
+      return respond(
+        {
+          error:
+            "Payment was created, but saving its details failed. Contact the store administrator.",
+        },
+        500,
+      );
+    }
+
+    return respond({
+      success: true,
+      order_id: order.id,
+      order_reference: order.id,
+      transaction_id: transactionId,
+      currency: finalCurrency,
+      amount: finalAmount,
+      payment_url: paymentUrl,
+    });
+  } catch (error) {
+    console.error("Checkout error:", error);
+
+    return respond(
+      {
+        error: "Checkout setup failed. Check the function logs.",
+      },
+      500,
     );
   }
 });

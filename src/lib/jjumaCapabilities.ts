@@ -54,6 +54,16 @@ export interface JjumaGatewayMetadata {
   enabled_currencies?: string[];
   providers_available?: string[];
   currency_options?: JjumaCurrencyOption[];
+  link?: {
+    enabled_gateways?: string[];
+    providers?: string[];
+  };
+  conversion_settings?: {
+    enable_currency_selector?: boolean;
+    enable_currency_conversion?: boolean;
+    supported_checkout_currencies?: string[];
+    currency_commissions?: Record<string, unknown>;
+  };
 }
 
 interface CountryMeta {
@@ -141,9 +151,50 @@ const FALLBACK_CURRENCY_OPTIONS: JjumaCurrencyOption[] = [
     country: 'Uganda',
     countries: ['Uganda'],
     checkout_available: true,
-    supported_payment_methods: ['mobile_money'],
-    supported_providers: ['iotec'],
-    provider_payment_methods: { iotec: ['mobile_money'] },
+    supported_payment_methods: ['mobile_money', 'card'],
+    supported_providers: ['iotec', 'flutterwave'],
+    provider_payment_methods: { iotec: ['mobile_money'], flutterwave: ['card'] },
+  },
+  {
+    code: 'KES',
+    country: 'Kenya',
+    countries: ['Kenya'],
+    checkout_available: true,
+    supported_payment_methods: ['mobile_money', 'card'],
+    supported_providers: ['flutterwave'],
+    provider_payment_methods: { flutterwave: ['mobile_money', 'card'] },
+  },
+  {
+    code: 'TZS',
+    country: 'Tanzania',
+    countries: ['Tanzania'],
+    checkout_available: true,
+    supported_payment_methods: ['mobile_money', 'card'],
+    supported_providers: ['flutterwave'],
+  },
+  {
+    code: 'RWF',
+    country: 'Rwanda',
+    countries: ['Rwanda'],
+    checkout_available: true,
+    supported_payment_methods: ['mobile_money', 'card'],
+    supported_providers: ['flutterwave'],
+  },
+  {
+    code: 'GHS',
+    country: 'Ghana',
+    countries: ['Ghana'],
+    checkout_available: true,
+    supported_payment_methods: ['mobile_money', 'card'],
+    supported_providers: ['flutterwave'],
+  },
+  {
+    code: 'USD',
+    country: 'Global',
+    countries: ['Global', 'International'],
+    checkout_available: true,
+    supported_payment_methods: ['card'],
+    supported_providers: ['flutterwave'],
   },
 ];
 
@@ -411,6 +462,123 @@ export function filterMethodsForRegion(
   return [...regionalMobile, ...universalCards];
 }
 
+function synthesizeEffectiveOptions(
+  gatewayMetadata?: JjumaGatewayMetadata | null,
+): JjumaCurrencyOption[] {
+  const baseOptions =
+    gatewayMetadata?.currency_options && gatewayMetadata.currency_options.length > 0
+      ? [...gatewayMetadata.currency_options]
+      : [...FALLBACK_CURRENCY_OPTIONS];
+
+  if (!gatewayMetadata) {
+    return baseOptions;
+  }
+
+  const allProviders = new Set(
+    [
+      ...(gatewayMetadata.providers_available || []),
+      ...(gatewayMetadata.link?.enabled_gateways || []),
+      ...(gatewayMetadata.link?.providers || []),
+    ]
+      .map((p) => String(p || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const hasCardGateway =
+    allProviders.has('flutterwave') ||
+    allProviders.has('pesapal') ||
+    allProviders.has('stripe') ||
+    allProviders.has('dpo');
+
+  const conv = gatewayMetadata.conversion_settings;
+  const multiCurrencyEnabled = Boolean(
+    conv?.enable_currency_selector || conv?.enable_currency_conversion || hasCardGateway,
+  );
+
+  const supportedCheckoutCurrencies = new Set(
+    [
+      ...(gatewayMetadata.enabled_currencies || []),
+      ...(multiCurrencyEnabled ? conv?.supported_checkout_currencies || [] : []),
+    ]
+      .map((c) => String(c || '').trim().toUpperCase())
+      .filter(Boolean),
+  );
+
+  const existingByCode = new Map<string, JjumaCurrencyOption>();
+  for (const opt of baseOptions) {
+    const code = String(opt.code || '').trim().toUpperCase();
+    if (code) existingByCode.set(code, opt);
+  }
+
+  // If link/conversion settings support Flutterwave / cards, ensure existing options also reflect card availability
+  if (hasCardGateway) {
+    for (const [code, opt] of existingByCode.entries()) {
+      if (opt.checkout_available === false) continue;
+      const methods = new Set(
+        (opt.supported_payment_methods || []).map((m) => String(m || '').trim().toLowerCase()),
+      );
+      if (!methods.has('card')) {
+        existingByCode.set(code, {
+          ...opt,
+          supported_payment_methods: [...(opt.supported_payment_methods || []), 'card'],
+          supported_providers: Array.from(
+            new Set([...(opt.supported_providers || []), 'flutterwave']),
+          ),
+        });
+      }
+    }
+  }
+
+  // Augment regional mobile money and universal USD card options advertised in conversion_settings / enabled_gateways
+  const regionalCurrencySpecs: Array<{
+    code: string;
+    country: string;
+    methods: string[];
+  }> = [
+    {
+      code: 'KES',
+      country: 'Kenya',
+      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
+    },
+    {
+      code: 'TZS',
+      country: 'Tanzania',
+      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
+    },
+    {
+      code: 'RWF',
+      country: 'Rwanda',
+      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
+    },
+    {
+      code: 'GHS',
+      country: 'Ghana',
+      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
+    },
+    {
+      code: 'USD',
+      country: 'Global',
+      methods: ['card'],
+    },
+  ];
+
+  for (const spec of regionalCurrencySpecs) {
+    if (!existingByCode.has(spec.code) && supportedCheckoutCurrencies.has(spec.code)) {
+      if (spec.code === 'USD' && !hasCardGateway) continue;
+      existingByCode.set(spec.code, {
+        code: spec.code,
+        country: spec.country,
+        countries: [spec.country],
+        checkout_available: true,
+        supported_payment_methods: spec.methods,
+        supported_providers: Array.from(allProviders),
+      });
+    }
+  }
+
+  return Array.from(existingByCode.values());
+}
+
 export function buildPaymentCapabilities(params: {
   detectedCountry: string;
   selectedCountry?: string | null;
@@ -421,12 +589,7 @@ export function buildPaymentCapabilities(params: {
   const selected = normalizeCountryCode(params.selectedCountry) || detected;
   const meta = getCountryMeta(selected);
 
-  const rawOptions =
-    params.gatewayMetadata?.currency_options &&
-    params.gatewayMetadata.currency_options.length > 0
-      ? params.gatewayMetadata.currency_options
-      : FALLBACK_CURRENCY_OPTIONS;
-
+  const rawOptions = synthesizeEffectiveOptions(params.gatewayMetadata);
   const activeOptions = rawOptions.filter((o) => o.checkout_available !== false);
 
   const countryMap = new Map<string, CountryOption>();
