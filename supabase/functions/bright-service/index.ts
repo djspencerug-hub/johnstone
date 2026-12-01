@@ -133,6 +133,16 @@ async function convertAmountServerSide(
   }
 }
 
+async function safeParseJson(res: Response): Promise<Record<string, any> | null> {
+  const raw = await res.text().catch(() => "");
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Record<string, any>;
+  } catch {
+    return { rawMessage: raw.slice(0, 300) };
+  }
+}
+
 function sanitizeReturnUrl(raw?: unknown): string {
   const fallback = "https://onespencer.com.de/";
   if (typeof raw !== "string" || !raw.trim()) return fallback;
@@ -176,11 +186,14 @@ Deno.serve(async (req) => {
     const jjumaKey = Deno.env.get("JJUMA_PUBLIC_KEY");
 
     if (!supabaseUrl || !serviceKey || !jjumaKey) {
-      throw new Error("Required server secrets are missing.");
+      return respond({ error: "Required server secrets are missing." }, 500);
     }
 
     const db = createClient(supabaseUrl, serviceKey);
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return respond({ error: "Invalid JSON request body." }, 400);
+    }
 
     const {
       pack_id,
@@ -190,7 +203,7 @@ Deno.serve(async (req) => {
       currency: rawRequestedCurrency,
       payment_method,
       return_url,
-    } = body;
+    } = body as Record<string, unknown>;
 
     if (
       !pack_id ||
@@ -273,38 +286,70 @@ Deno.serve(async (req) => {
           basePrice.currency,
           requestedCurrency,
         );
-        if (!converted) {
-          return respond(
-            {
-              error: `Could not convert ${basePrice.currency} price to ${requestedCurrency}.`,
-            },
-            400,
-          );
+        if (converted) {
+          finalCurrency = requestedCurrency;
+          finalAmount = converted;
         }
-        finalCurrency = requestedCurrency;
-        finalAmount = converted;
       }
     }
 
-    const { data: order, error: orderError } = await db
+    const buildOrderRow = (amt: number, curr: string) => ({
+      pack_id: pack!.id,
+      pack_name: pack!.name,
+      amount: amt,
+      currency: curr,
+      customer_name: customer_name.trim(),
+      customer_email: customer_email ? String(customer_email).trim() : null,
+      customer_phone: customer_phone ? String(customer_phone).trim() : null,
+    });
+
+    let orderInsert = await db
       .from("payment_orders")
-      .insert({
-        pack_id: pack.id,
-        pack_name: pack.name,
-        amount: finalAmount,
-        currency: finalCurrency,
-        customer_name: customer_name.trim(),
-        customer_email: customer_email || null,
-        customer_phone: customer_phone || null,
-      })
+      .insert(buildOrderRow(finalAmount, finalCurrency))
       .select("id")
       .single();
 
-    if (orderError || !order) {
-      console.error("Order save failed:", orderError);
-      throw new Error("Could not save the order.");
+    // Handle legacy Supabase schemas where payment_orders.amount is integer/bigint
+    if (
+      orderInsert.error &&
+      /integer|bigint|22P02|invalid input syntax/i.test(orderInsert.error.message || "")
+    ) {
+      const wholeAmount = Math.max(1, Math.round(finalAmount));
+      finalAmount = wholeAmount;
+      orderInsert = await db
+        .from("payment_orders")
+        .insert(buildOrderRow(finalAmount, finalCurrency))
+        .select("id")
+        .single();
     }
 
+    // Handle schemas where payment_orders.currency has a check constraint rejecting non-base currencies
+    if (
+      orderInsert.error &&
+      finalCurrency !== basePrice.currency &&
+      /currency|constraint|check/i.test(orderInsert.error.message || "")
+    ) {
+      finalCurrency = basePrice.currency;
+      finalAmount = Math.max(1, Math.round(basePrice.amount));
+      orderInsert = await db
+        .from("payment_orders")
+        .insert(buildOrderRow(finalAmount, finalCurrency))
+        .select("id")
+        .single();
+    }
+
+    if (orderInsert.error || !orderInsert.data) {
+      console.error("Order save failed:", orderInsert.error);
+      return respond(
+        {
+          error: "Could not save the order.",
+          details: orderInsert.error?.message || "Database insert rejected.",
+        },
+        500,
+      );
+    }
+
+    const order = orderInsert.data;
     const safeReturnUrl = sanitizeReturnUrl(return_url);
     const cleanMethod =
       typeof payment_method === "string" && payment_method.trim()
@@ -317,8 +362,8 @@ Deno.serve(async (req) => {
         currency: curr,
         description: `One Music Store - ${pack!.name}`,
         customer_name: customer_name.trim(),
-        customer_email: customer_email || undefined,
-        customer_phone: customer_phone || undefined,
+        customer_email: customer_email ? String(customer_email).trim() : undefined,
+        customer_phone: customer_phone ? String(customer_phone).trim() : undefined,
         return_url: safeReturnUrl,
         external_order_id: order.id,
         metadata: {
@@ -340,7 +385,7 @@ Deno.serve(async (req) => {
       },
     );
 
-    let result = await paymentResponse.json();
+    let result = await safeParseJson(paymentResponse);
     let payment = result?.data;
     let paymentUrl = payment?.payment_url;
     let transactionId = payment?.transaction_id;
@@ -364,7 +409,7 @@ Deno.serve(async (req) => {
           body: buildJjumaPayload(basePrice.amount, basePrice.currency),
         },
       );
-      const retryResult = await retryResponse.json();
+      const retryResult = await safeParseJson(retryResponse);
       if (
         retryResponse.ok &&
         retryResult?.status === "success" &&
@@ -404,6 +449,7 @@ Deno.serve(async (req) => {
           details:
             result?.message ||
             result?.error ||
+            result?.rawMessage ||
             "Check the JJuma API response.",
         },
         502,
@@ -425,6 +471,7 @@ Deno.serve(async (req) => {
         {
           error:
             "Payment was created, but saving its details failed. Contact the store administrator.",
+          details: updateError.message,
         },
         500,
       );
@@ -444,7 +491,10 @@ Deno.serve(async (req) => {
 
     return respond(
       {
-        error: "Checkout setup failed. Check the function logs.",
+        error:
+          error instanceof Error
+            ? `Checkout setup failed: ${error.message}`
+            : "Checkout setup failed. Check the function logs.",
       },
       500,
     );

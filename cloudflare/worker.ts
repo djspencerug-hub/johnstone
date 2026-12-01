@@ -1252,6 +1252,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           order_reference?: string;
           order_id?: string;
           error?: string;
+          details?: string;
           message?: string;
         };
 
@@ -1279,12 +1280,16 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           });
         }
 
+        const detailedError =
+          fnBody.error && fnBody.details
+            ? `${fnBody.error} (${fnBody.details})`
+            : fnBody.error || fnBody.message;
+
         return jsonResponse(
           {
             success: false,
             error:
-              fnBody.error ||
-              fnBody.message ||
+              detailedError ||
               'Unable to initialize JJuma payment session. Ensure bright-service or SUPABASE_SERVICE_ROLE_KEY is configured.',
           },
           502,

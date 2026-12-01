@@ -636,6 +636,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
   const handleCountryChange = (nextCode: string) => {
     setManualCountryOverride(nextCode);
     setSelectedCountry(nextCode);
+    setSelectedMethod(null);
     setError(null);
   };
 

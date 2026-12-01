@@ -55,10 +55,12 @@ export interface JjumaGatewayMetadata {
   providers_available?: string[];
   currency_options?: JjumaCurrencyOption[];
   link?: {
+    currency?: string;
     enabled_gateways?: string[];
     providers?: string[];
   };
   conversion_settings?: {
+    base_currency?: string;
     enable_currency_selector?: boolean;
     enable_currency_conversion?: boolean;
     supported_checkout_currencies?: string[];
@@ -529,12 +531,24 @@ function synthesizeEffectiveOptions(
     }
   }
 
-  // Augment regional mobile money and universal USD card options advertised in conversion_settings / enabled_gateways
+  // Augment UGX, regional mobile money, and universal USD card options advertised in conversion_settings / enabled_gateways
+  const isUgBase =
+    String(gatewayMetadata.conversion_settings?.base_currency || '').trim().toUpperCase() === 'UGX' ||
+    allProviders.has('iotec') ||
+    supportedCheckoutCurrencies.has('UGX');
+
   const regionalCurrencySpecs: Array<{
     code: string;
     country: string;
     methods: string[];
+    ensure?: boolean;
   }> = [
+    {
+      code: 'UGX',
+      country: 'Uganda',
+      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
+      ensure: isUgBase,
+    },
     {
       code: 'KES',
       country: 'Kenya',
@@ -563,7 +577,7 @@ function synthesizeEffectiveOptions(
   ];
 
   for (const spec of regionalCurrencySpecs) {
-    if (!existingByCode.has(spec.code) && supportedCheckoutCurrencies.has(spec.code)) {
+    if (!existingByCode.has(spec.code) && (spec.ensure || supportedCheckoutCurrencies.has(spec.code))) {
       if (spec.code === 'USD' && !hasCardGateway) continue;
       existingByCode.set(spec.code, {
         code: spec.code,

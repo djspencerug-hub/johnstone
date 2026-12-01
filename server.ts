@@ -1340,6 +1340,7 @@ async function startServer() {
           order_reference?: string;
           order_id?: string;
           error?: string;
+          details?: string;
           message?: string;
         };
 
@@ -1369,11 +1370,15 @@ async function startServer() {
           return;
         }
 
+        const detailedError =
+          fnBody.error && fnBody.details
+            ? `${fnBody.error} (${fnBody.details})`
+            : fnBody.error || fnBody.message;
+
         res.status(502).json({
           success: false,
           error:
-            fnBody.error ||
-            fnBody.message ||
+            detailedError ||
             'Unable to initialize JJuma payment session. Ensure bright-service or SUPABASE_SERVICE_ROLE_KEY is configured.',
         });
         return;
