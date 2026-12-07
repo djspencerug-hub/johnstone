@@ -40,6 +40,7 @@ import {
   ProductFormModal,
   type AdminCategoryTab,
 } from '../components/admin/ProductFormModal';
+import { parseYouTubeUrl } from '../lib/youtube';
 import type { PaymentEvent, PaymentOrder, Product } from '../types/store';
 
 type AdminTab = 'overview' | 'drops' | 'library' | 'software' | 'orders' | 'settings';
@@ -805,13 +806,28 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
             <tbody className="divide-y divide-[#1D202C]">
               {list.map((p) => {
                 const parsed = parsePriceInfo(p.price, p.usd_price);
+                const demoStatus = isMusicLibraryProduct(p)
+                  ? parseYouTubeUrl(p.youtube_demo_url).status
+                  : null;
                 return (
                   <tr key={p.id} className="hover:bg-[#151720]">
                     <td className="px-4 py-3">
                       <div className="font-semibold text-zinc-100">{p.name}</div>
-                      <div className="text-xs text-zinc-500 truncate max-w-xs">
+                      <div className="text-xs text-zinc-500 truncate max-w-md">
                         {p.audio_url ? 'Audio preview attached' : 'No preview'} ·{' '}
                         {p.download_path || p.drive ? 'Download linked' : 'No download file'}
+                        {demoStatus !== null && (
+                          <>
+                            {' · '}
+                            {demoStatus === 'valid' ? (
+                              <span className="text-emerald-400">YouTube demo assigned</span>
+                            ) : demoStatus === 'invalid' ? (
+                              <span className="text-amber-400">Invalid YouTube demo</span>
+                            ) : (
+                              <span>No demo video</span>
+                            )}
+                          </>
+                        )}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs text-zinc-300">{p.category}</td>

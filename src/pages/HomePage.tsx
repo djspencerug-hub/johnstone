@@ -16,13 +16,15 @@ import type { Product, SectionSlug } from '../types/store';
 interface HomePageProps {
   onNavigate: (route: SectionSlug) => void;
   onOrder: (product: Product) => void;
+  onWatchDemo?: (product: Product) => void;
 }
 
-export function HomePage({ onNavigate, onOrder }: HomePageProps) {
+export function HomePage({ onNavigate, onOrder, onWatchDemo }: HomePageProps) {
   const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } =
     useStore();
 
   const published = products.filter((p) => p.published);
+  const libraryProducts = published.filter(isMusicLibraryProduct);
   const hasGlobalSearch = Boolean(searchQuery.trim());
   const matchingProducts = hasGlobalSearch
     ? published.filter((p) => matchesProductSearch(p, searchQuery))
@@ -32,7 +34,7 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
   const libraryCount = matchingProducts.filter(isMusicLibraryProduct).length;
   const softwareCount = matchingProducts.filter(isDjSoftwareProduct).length;
 
-  const featuredProducts = hasGlobalSearch ? matchingProducts : published.slice(0, 6);
+  const displayedProducts = hasGlobalSearch ? matchingProducts : libraryProducts;
   const previewUrl = sanitizeHttpUrl(settings.preview_link);
   const showPreview = settings.preview_enabled && Boolean(previewUrl);
   const whatsappUrl = buildWhatsAppUrl(
@@ -199,19 +201,19 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
         )}
       </section>
 
-      {/* Featured Catalog Releases / Global Search Results */}
+      {/* Music Library Catalog / Global Search Results */}
       <section id="catalog-results" className="mx-auto max-w-7xl px-4 pb-12 sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#232734] pb-4">
           <div>
             <h2 className="font-display text-2xl font-bold text-zinc-100">
-              {hasGlobalSearch ? 'Search Results' : 'Latest Releases'}
+              {hasGlobalSearch ? 'Search Results' : 'Music Library'}
             </h2>
             <p className="mt-1 text-sm text-zinc-400">
               {hasGlobalSearch
-                ? `Showing ${featuredProducts.length} ${
-                    featuredProducts.length === 1 ? 'product' : 'products'
+                ? `Showing ${displayedProducts.length} ${
+                    displayedProducts.length === 1 ? 'product' : 'products'
                   } matching "${searchQuery.trim()}" across all categories.`
-                : 'Live digital releases managed directly from the One Music Store catalog.'}
+                : 'Live DJ music packs synced directly with the One Music Store Music Library catalog.'}
             </p>
           </div>
           {hasGlobalSearch ? (
@@ -228,7 +230,7 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
               onClick={() => onNavigate('music-library')}
               className="text-sm font-semibold text-blue-400 hover:text-blue-300 cursor-pointer"
             >
-              View all releases
+              Filter by genre
             </button>
           )}
         </div>
@@ -255,10 +257,16 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
               />
             ))}
           </div>
-        ) : featuredProducts.length > 0 ? (
+        ) : displayedProducts.length > 0 ? (
           <div className="mt-6 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-            {featuredProducts.map((product, index) => (
-              <ProductCard key={product.id} product={product} onOrder={onOrder} index={index} />
+            {displayedProducts.map((product, index) => (
+              <ProductCard
+                key={product.id}
+                product={product}
+                onOrder={onOrder}
+                onWatchDemo={onWatchDemo}
+                index={index}
+              />
             ))}
           </div>
         ) : (
@@ -266,7 +274,7 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
             <p className="text-sm text-zinc-400">
               {hasGlobalSearch
                 ? `No products matched "${searchQuery.trim()}" by name or category.`
-                : 'No products have been published yet. New releases added by the store administrator will appear here automatically.'}
+                : 'No music packs have been published yet. New releases added by the store administrator will appear here automatically.'}
             </p>
             {hasGlobalSearch && (
               <button

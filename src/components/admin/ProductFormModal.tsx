@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   FileArchive,
+  Film,
   Image as ImageIcon,
   Loader2,
   Music,
@@ -17,6 +18,7 @@ import {
   parsePriceInfo,
   slugify,
 } from '../../lib/supabase';
+import { parseYouTubeUrl } from '../../lib/youtube';
 import type { Product } from '../../types/store';
 
 export type AdminCategoryTab = 'drops' | 'library' | 'software';
@@ -95,6 +97,9 @@ export function ProductFormModal({
   );
   const [description, setDescription] = useState(existingProduct?.description || '');
   const [coverUrl, setCoverUrl] = useState(existingProduct?.cover || '');
+  const [youtubeDemoUrl, setYoutubeDemoUrl] = useState(
+    existingProduct?.youtube_demo_url || '',
+  );
   const [audioUrl, setAudioUrl] = useState(existingProduct?.audio_url || '');
   const [downloadPath, setDownloadPath] = useState(existingProduct?.download_path || '');
   const [driveLink, setDriveLink] = useState(existingProduct?.drive || '');
@@ -117,6 +122,7 @@ export function ProductFormModal({
 
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const parsedYoutubeDemo = parseYouTubeUrl(youtubeDemoUrl);
 
   const uploadViaAdminApi = async (
     file: File,
@@ -260,6 +266,14 @@ export function ProductFormModal({
       return;
     }
 
+    if (youtubeDemoUrl.trim() && parsedYoutubeDemo.status === 'invalid') {
+      setError(
+        parsedYoutubeDemo.error ||
+          'Please enter a valid YouTube video URL or clear the YouTube Demo field.',
+      );
+      return;
+    }
+
     const numericPrice = priceValue.trim() ? Number(priceValue.replace(/[^0-9.]/g, '')) : 0;
     const formattedPrice =
       numericPrice > 0
@@ -274,6 +288,7 @@ export function ProductFormModal({
       price: formattedPrice,
       usd_price: currency === 'USD' && numericPrice > 0 ? String(numericPrice) : '',
       cover: coverUrl.trim(),
+      youtube_demo_url: parsedYoutubeDemo.canonicalUrl || '',
       description: description.trim(),
       drive: driveLink.trim(),
       order_link: orderLink.trim(),
@@ -497,6 +512,54 @@ export function ProductFormModal({
                 )}
               </div>
             </div>
+
+            {(tab === 'library' || Boolean(existingProduct?.youtube_demo_url)) && (
+              <div className="border-t border-[#1D202C] pt-3">
+                <label
+                  htmlFor="prod-youtube-demo"
+                  className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+                >
+                  <Film className="h-3.5 w-3.5 text-blue-400" />
+                  YouTube Demo URL (optional — plays when cover play button is clicked)
+                </label>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <input
+                    id="prod-youtube-demo"
+                    type="url"
+                    value={youtubeDemoUrl}
+                    onChange={(e) => setYoutubeDemoUrl(e.target.value)}
+                    placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+                    className="w-full rounded-lg border border-[#232734] bg-[#111217] px-3 py-1.5 text-xs text-zinc-200 focus:border-blue-500 focus:outline-none"
+                  />
+                  {youtubeDemoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setYoutubeDemoUrl('')}
+                      aria-label="Remove YouTube demo URL"
+                      title="Remove YouTube demo URL"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-rose-500/30 text-rose-400 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                {parsedYoutubeDemo.status === 'valid' && parsedYoutubeDemo.videoId ? (
+                  <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Valid YouTube video detected (ID: {parsedYoutubeDemo.videoId})</span>
+                  </p>
+                ) : parsedYoutubeDemo.status === 'invalid' ? (
+                  <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{parsedYoutubeDemo.error}</span>
+                  </p>
+                ) : (
+                  <p className="mt-1.5 text-[11px] text-zinc-500">
+                    Supports youtube.com/watch?v=..., youtu.be/..., and youtube.com/embed/... links.
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Audio Preview Upload */}
             <div className="flex flex-col gap-2 border-t border-[#1D202C] pt-3 sm:flex-row sm:items-center sm:justify-between">

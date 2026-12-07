@@ -24,6 +24,7 @@ export interface Product {
   order_link?: string | null;
   audio_url?: string | null;
   audio_path?: string | null;
+  youtube_demo_url?: string | null;
   download_path?: string | null;
   delivery_instructions?: string | null;
   track_count?: number | null;

@@ -5,6 +5,7 @@ import { useAudioPlayer } from '../context/AudioContext';
 import {
   isDjDropsProduct,
   isDjSoftwareProduct,
+  isMusicLibraryProduct,
   parsePriceInfo,
   sanitizeHttpUrl,
 } from '../lib/supabase';
@@ -13,6 +14,7 @@ import type { Product } from '../types/store';
 interface ProductCardProps {
   product: Product;
   onOrder: (product: Product) => void;
+  onWatchDemo?: (product: Product) => void;
   index?: number;
 }
 
@@ -23,7 +25,7 @@ function formatTime(sec: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
+export function ProductCard({ product, onOrder, onWatchDemo, index = 0 }: ProductCardProps) {
   const prefersReducedMotion = useReducedMotion();
   const { currentTrack, isPlaying, isLoading, error, currentTime, duration, playTrack, seek } =
     useAudioPlayer();
@@ -33,6 +35,7 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
   const audioUrl = sanitizeHttpUrl(product.audio_url);
   const isDrop = isDjDropsProduct(product);
   const isSoftware = isDjSoftwareProduct(product);
+  const isMusicPack = isMusicLibraryProduct(product);
   const priceInfo = parsePriceInfo(product.price, product.usd_price);
   const orderingEnabled = product.ordering_enabled !== false;
 
@@ -94,6 +97,27 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
               {product.category}
             </span>
           </div>
+        )}
+
+        {isMusicPack && onWatchDemo && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onWatchDemo(product);
+            }}
+            aria-label={`Play YouTube demo for ${product.name}`}
+            className="absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2 flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full border border-white/25 bg-black/55 backdrop-blur-sm text-white shadow-lg transition-all duration-200 hover:scale-110 hover:bg-black/75 hover:border-white/55 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#111217] cursor-pointer"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+              className="h-5 w-5 sm:h-6 sm:w-6 translate-x-[1.5px] text-white"
+            >
+              <path d="M8 5.14v14l11-7-11-7z" />
+            </svg>
+          </button>
         )}
       </div>
 
@@ -211,7 +235,7 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
                 : 'bg-[#1A1D27] text-zinc-500 cursor-not-allowed'
             }`}
           >
-            {orderingEnabled ? 'Order Now' : 'Unavailable'}
+            {orderingEnabled ? 'Download Now' : 'Unavailable'}
           </button>
         </div>
       </div>

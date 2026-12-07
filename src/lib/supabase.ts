@@ -76,6 +76,7 @@ export function normalizeProduct(raw: Partial<Product> & { id: string }): Produc
     drive: raw.drive != null ? String(raw.drive) : '',
     order_link: raw.order_link != null ? String(raw.order_link) : '',
     audio_url: raw.audio_url != null ? String(raw.audio_url) : '',
+    youtube_demo_url: raw.youtube_demo_url != null ? String(raw.youtube_demo_url) : '',
     track_count: typeof raw.track_count === 'number' ? raw.track_count : null,
     ordering_enabled: raw.ordering_enabled !== false,
     download_path: raw.download_path ?? null,

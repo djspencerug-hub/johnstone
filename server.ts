@@ -4,12 +4,13 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import dotenv from 'dotenv';
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   buildPaymentCapabilities,
   detectCountryFromRequest,
   type JjumaGatewayMetadata,
 } from './src/lib/jjumaCapabilities.ts';
+import { parseYouTubeUrl, sanitizeYouTubeDemoUrl } from './src/lib/youtube.ts';
 
 dotenv.config();
 
@@ -128,6 +129,98 @@ function sanitizeHttpUrl(raw?: string | null): string {
     return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '';
   } catch {
     return '';
+  }
+}
+
+const PACK_DEMOS_SETTING_KEY = 'pack_youtube_demos';
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnySupabaseClient = SupabaseClient<any, any, any>;
+
+async function readDemoFallbackMap(db: AnySupabaseClient): Promise<Record<string, string>> {
+  try {
+    const { data, error } = await db
+      .from('store_settings')
+      .select('value')
+      .eq('key', PACK_DEMOS_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data?.value || typeof data.value !== 'object' || Array.isArray(data.value)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(data.value as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        const clean = sanitizeYouTubeDemoUrl(v);
+        if (clean) out[k] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function mergeDemoFallback<T extends Record<string, unknown>>(
+  rows: T[],
+  demoMap: Record<string, string>,
+): T[] {
+  return rows.map((row) => {
+    const id = typeof row.id === 'string' ? row.id : '';
+    const existing = typeof row.youtube_demo_url === 'string' ? row.youtube_demo_url : '';
+    if (!existing && id && demoMap[id]) {
+      return { ...row, youtube_demo_url: demoMap[id] };
+    }
+    return row;
+  });
+}
+
+async function syncDemoFallbackEntry(
+  db: AnySupabaseClient,
+  packId: string,
+  canonicalDemoUrl: string,
+  removeOnly = false,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const current = await readDemoFallbackMap(db);
+    const next: Record<string, string> = { ...current };
+    const hadKey = Object.prototype.hasOwnProperty.call(next, packId);
+
+    if (removeOnly || !canonicalDemoUrl) {
+      if (!hadKey) return { ok: true };
+      delete next[packId];
+    } else {
+      if (next[packId] === canonicalDemoUrl) return { ok: true };
+      next[packId] = canonicalDemoUrl;
+    }
+
+    const { error } = await db.from('store_settings').upsert(
+      {
+        key: PACK_DEMOS_SETTING_KEY,
+        value: next,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' },
+    );
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Unable to sync demo link.' };
+  }
+}
+
+async function clearAllDemoFallbacks(db: AnySupabaseClient): Promise<void> {
+  try {
+    await db.from('store_settings').upsert(
+      {
+        key: PACK_DEMOS_SETTING_KEY,
+        value: {},
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' },
+    );
+  } catch {
+    // ignore cleanup errors
   }
 }
 
@@ -1040,7 +1133,9 @@ async function startServer() {
   // Public Storefront Catalog Fallback (strictly public columns, published = true only)
   app.get('/api/products', async (_req: Request, res: Response) => {
     const PUBLIC_EXTENDED =
-      'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+      'id, name, slug, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+    const PUBLIC_BASE_WITH_DEMO =
+      'id, name, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, published, sort_order, created_at, updated_at';
     const PUBLIC_BASE =
       'id, name, category, price, usd_price, cover, description, order_link, audio_url, published, sort_order, created_at, updated_at';
     const PUBLIC_MINIMAL =
@@ -1055,76 +1150,45 @@ async function startServer() {
       );
 
     try {
-      const q = await publicSupabase
-        .from('music_packs')
-        .select(PUBLIC_EXTENDED)
-        .eq('published', true)
-        .order('sort_order', { ascending: true });
+      const tiers = [PUBLIC_EXTENDED, PUBLIC_BASE_WITH_DEMO, PUBLIC_BASE, PUBLIC_MINIMAL];
+      let loadedRows: Record<string, unknown>[] | null = null;
+      let lastError: {
+        code?: string;
+        message?: string;
+        details?: string;
+        hint?: string;
+      } | null = null;
 
-      if (!q.error) {
-        res.json({ products: q.data || [] });
-        return;
-      }
-
-      if (isMissingCol(q.error)) {
-        console.warn('[GET /api/products] Extended music_packs columns missing; retrying base:', {
-          code: q.error.code,
-          message: q.error.message,
-        });
-        const fb = await publicSupabase
+      for (const columns of tiers) {
+        const resQuery = await publicSupabase
           .from('music_packs')
-          .select(PUBLIC_BASE)
+          .select(columns)
           .eq('published', true)
           .order('sort_order', { ascending: true });
 
-        if (!fb.error) {
-          res.json({ products: fb.data || [] });
-          return;
+        if (!resQuery.error) {
+          loadedRows = (resQuery.data || []) as unknown as Record<string, unknown>[];
+          break;
         }
-
-        if (isMissingCol(fb.error)) {
-          console.warn('[GET /api/products] Base music_packs columns missing; retrying minimal:', {
-            code: fb.error.code,
-            message: fb.error.message,
-          });
-          const min = await publicSupabase
-            .from('music_packs')
-            .select(PUBLIC_MINIMAL)
-            .eq('published', true)
-            .order('sort_order', { ascending: true });
-
-          if (!min.error) {
-            res.json({ products: min.data || [] });
-            return;
-          }
-
-          console.error('[GET /api/products] Minimal music_packs query failed:', {
-            code: min.error.code,
-            message: min.error.message,
-            details: min.error.details,
-            hint: min.error.hint,
-          });
-          res.status(502).json({ error: min.error.message, products: [] });
-          return;
+        lastError = resQuery.error;
+        if (!isMissingCol(resQuery.error)) {
+          break;
         }
+      }
 
-        console.error('[GET /api/products] Base music_packs query failed:', {
-          code: fb.error.code,
-          message: fb.error.message,
-          details: fb.error.details,
-          hint: fb.error.hint,
-        });
-        res.status(502).json({ error: fb.error.message, products: [] });
+      if (loadedRows !== null) {
+        const demoMap = await readDemoFallbackMap(publicSupabase);
+        res.json({ products: mergeDemoFallback(loadedRows, demoMap) });
         return;
       }
 
-      console.error('[GET /api/products] Extended music_packs query failed:', {
-        code: q.error.code,
-        message: q.error.message,
-        details: q.error.details,
-        hint: q.error.hint,
+      console.error('[GET /api/products] music_packs query failed:', {
+        code: lastError?.code,
+        message: lastError?.message,
+        details: lastError?.details,
+        hint: lastError?.hint,
       });
-      res.status(502).json({ error: q.error.message, products: [] });
+      res.status(502).json({ error: lastError?.message || 'Unable to fetch catalog.', products: [] });
     } catch (err) {
       console.error('[GET /api/products] Unexpected catalog error:', err);
       res.status(502).json({
@@ -1817,7 +1881,10 @@ async function startServer() {
       res.status(400).json({ error: error.message });
       return;
     }
-    res.json({ products: data || [] });
+    const demoMap = await readDemoFallbackMap(db);
+    res.json({
+      products: mergeDemoFallback((data || []) as Record<string, unknown>[], demoMap),
+    });
   });
 
   app.post('/api/admin/products', requireAdmin, async (req: AdminRequest, res: Response) => {
@@ -1828,6 +1895,16 @@ async function startServer() {
       res.status(400).json({ error: 'Product name is required.' });
       return;
     }
+
+    const rawDemoInput = typeof body.youtube_demo_url === 'string' ? body.youtube_demo_url : '';
+    const parsedDemo = parseYouTubeUrl(rawDemoInput);
+    if (rawDemoInput.trim() && parsedDemo.status === 'invalid') {
+      res.status(400).json({
+        error: parsedDemo.error || 'Please enter a valid YouTube video URL.',
+      });
+      return;
+    }
+    const cleanDemoUrl = parsedDemo.canonicalUrl || '';
 
     const corePayload = {
       name,
@@ -1845,6 +1922,7 @@ async function startServer() {
 
     const extendedPayload = {
       ...corePayload,
+      youtube_demo_url: cleanDemoUrl,
       slug: String(body.slug || ''),
       track_count: typeof body.track_count === 'number' ? body.track_count : null,
       ordering_enabled: body.ordering_enabled !== false,
@@ -1852,24 +1930,58 @@ async function startServer() {
       delivery_instructions: body.delivery_instructions ? String(body.delivery_instructions) : null,
     };
 
+    const isMissingColErr = (err: { code?: string; message?: string } | null) =>
+      Boolean(err && (err.code === 'PGRST204' || err.code === '42703' || /column/i.test(err.message || '')));
+
     let result = await db.from('music_packs').insert(extendedPayload).select().single();
+    let savedDemoColumn = !result.error;
     let warning: string | undefined;
 
-    if (
-      result.error &&
-      (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
-    ) {
-      result = await db.from('music_packs').insert(corePayload).select().single();
-      warning =
-        'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+    if (isMissingColErr(result.error)) {
+      result = await db
+        .from('music_packs')
+        .insert({ ...corePayload, youtube_demo_url: cleanDemoUrl })
+        .select()
+        .single();
+      savedDemoColumn = !result.error;
+
+      if (isMissingColErr(result.error)) {
+        result = await db.from('music_packs').insert(corePayload).select().single();
+        savedDemoColumn = false;
+      }
+
+      if (!result.error) {
+        warning =
+          'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+      }
     }
 
-    if (result.error) {
-      res.status(400).json({ error: result.error.message });
+    if (result.error || !result.data) {
+      res.status(400).json({ error: result.error?.message || 'Unable to create product.' });
       return;
     }
 
-    res.status(201).json({ product: result.data, warning });
+    const savedId = String((result.data as Record<string, unknown>).id || '');
+    if (savedId) {
+      if (savedDemoColumn) {
+        await syncDemoFallbackEntry(db, savedId, '', true);
+      } else {
+        const fbSync = await syncDemoFallbackEntry(db, savedId, cleanDemoUrl, false);
+        if (!fbSync.ok && cleanDemoUrl) {
+          warning = fbSync.error || 'Product saved, but YouTube demo link could not be saved.';
+        }
+      }
+    }
+
+    const finalProduct = {
+      ...(result.data as Record<string, unknown>),
+      youtube_demo_url:
+        typeof (result.data as Record<string, unknown>).youtube_demo_url === 'string'
+          ? (result.data as Record<string, unknown>).youtube_demo_url
+          : cleanDemoUrl,
+    };
+
+    res.status(201).json({ product: finalProduct, warning });
   });
 
   app.patch('/api/admin/products/:id', requireAdmin, async (req: AdminRequest, res: Response) => {
@@ -1880,6 +1992,20 @@ async function startServer() {
     }
     const db = getPrivilegedAdminClient(req);
     const body = req.body as Record<string, unknown>;
+
+    const hasDemoField = 'youtube_demo_url' in body;
+    let cleanDemoUrl = '';
+    if (hasDemoField) {
+      const rawDemoInput = typeof body.youtube_demo_url === 'string' ? body.youtube_demo_url : '';
+      const parsedDemo = parseYouTubeUrl(rawDemoInput);
+      if (rawDemoInput.trim() && parsedDemo.status === 'invalid') {
+        res.status(400).json({
+          error: parsedDemo.error || 'Please enter a valid YouTube video URL.',
+        });
+        return;
+      }
+      cleanDemoUrl = parsedDemo.canonicalUrl || '';
+    }
 
     const coreUpdates: Record<string, unknown> = {};
     if ('name' in body) coreUpdates.name = String(body.name || '').trim();
@@ -1895,6 +2021,7 @@ async function startServer() {
     if ('sort_order' in body) coreUpdates.sort_order = Number(body.sort_order || 0);
 
     const extendedUpdates: Record<string, unknown> = { ...coreUpdates };
+    if (hasDemoField) extendedUpdates.youtube_demo_url = cleanDemoUrl;
     if ('slug' in body) extendedUpdates.slug = String(body.slug || '');
     if ('track_count' in body)
       extendedUpdates.track_count = typeof body.track_count === 'number' ? body.track_count : null;
@@ -1907,34 +2034,74 @@ async function startServer() {
         ? String(body.delivery_instructions)
         : null;
 
+    const isMissingColErr = (err: { code?: string; message?: string } | null) =>
+      Boolean(err && (err.code === 'PGRST204' || err.code === '42703' || /column/i.test(err.message || '')));
+
     let result = await db
       .from('music_packs')
       .update(extendedUpdates)
       .eq('id', id)
       .select()
       .single();
+    let savedDemoColumn = !result.error && hasDemoField;
     let warning: string | undefined;
 
-    if (
-      result.error &&
-      (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
-    ) {
-      result = await db
-        .from('music_packs')
-        .update(coreUpdates)
-        .eq('id', id)
-        .select()
-        .single();
-      warning =
-        'Updated core fields. Run the SQL migration to enable extended catalog columns.';
+    if (isMissingColErr(result.error)) {
+      if (hasDemoField) {
+        result = await db
+          .from('music_packs')
+          .update({ ...coreUpdates, youtube_demo_url: cleanDemoUrl })
+          .eq('id', id)
+          .select()
+          .single();
+        savedDemoColumn = !result.error;
+      }
+
+      if (!hasDemoField || isMissingColErr(result.error)) {
+        result = await db
+          .from('music_packs')
+          .update(coreUpdates)
+          .eq('id', id)
+          .select()
+          .single();
+        savedDemoColumn = false;
+      }
+
+      if (!result.error) {
+        warning =
+          'Updated core fields. Run the SQL migration to enable extended catalog columns.';
+      }
     }
 
-    if (result.error) {
-      res.status(400).json({ error: result.error.message });
+    if (result.error || !result.data) {
+      res.status(400).json({ error: result.error?.message || 'Unable to update product.' });
       return;
     }
 
-    res.json({ product: result.data, warning });
+    if (hasDemoField) {
+      if (savedDemoColumn) {
+        await syncDemoFallbackEntry(db, id, '', true);
+      } else {
+        const fbSync = await syncDemoFallbackEntry(db, id, cleanDemoUrl, false);
+        if (!fbSync.ok) {
+          res.status(400).json({ error: fbSync.error || 'Could not update YouTube demo URL.' });
+          return;
+        }
+      }
+    }
+
+    const demoMap = hasDemoField ? null : await readDemoFallbackMap(db);
+    const existingDemo = (result.data as Record<string, unknown>).youtube_demo_url;
+    const resolvedDemo = hasDemoField
+      ? cleanDemoUrl
+      : typeof existingDemo === 'string'
+        ? existingDemo
+        : demoMap?.[id] || '';
+
+    res.json({
+      product: { ...(result.data as Record<string, unknown>), youtube_demo_url: resolvedDemo },
+      warning,
+    });
   });
 
   app.delete('/api/admin/products/:id', requireAdmin, async (req: AdminRequest, res: Response) => {
@@ -1949,6 +2116,7 @@ async function startServer() {
       res.status(400).json({ error: error.message });
       return;
     }
+    await syncDemoFallbackEntry(db, id, '', true);
     res.json({ ok: true });
   });
 
@@ -1964,6 +2132,7 @@ async function startServer() {
       res.status(400).json({ error: error.message });
       return;
     }
+    await clearAllDemoFallbacks(db);
     res.json({ ok: true });
   });
 

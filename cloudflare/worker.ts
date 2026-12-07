@@ -1,9 +1,10 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   buildPaymentCapabilities,
   detectCountryFromRequest,
   type JjumaGatewayMetadata,
 } from '../src/lib/jjumaCapabilities.ts';
+import { parseYouTubeUrl, sanitizeYouTubeDemoUrl } from '../src/lib/youtube.ts';
 
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -197,6 +198,98 @@ function sanitizeHttpUrl(raw?: string | null): string {
     return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '';
   } catch {
     return '';
+  }
+}
+
+const PACK_DEMOS_SETTING_KEY = 'pack_youtube_demos';
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnySupabaseClient = SupabaseClient<any, any, any>;
+
+async function readDemoFallbackMap(db: AnySupabaseClient): Promise<Record<string, string>> {
+  try {
+    const { data, error } = await db
+      .from('store_settings')
+      .select('value')
+      .eq('key', PACK_DEMOS_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data?.value || typeof data.value !== 'object' || Array.isArray(data.value)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(data.value as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        const clean = sanitizeYouTubeDemoUrl(v);
+        if (clean) out[k] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function mergeDemoFallback<T extends Record<string, unknown>>(
+  rows: T[],
+  demoMap: Record<string, string>,
+): T[] {
+  return rows.map((row) => {
+    const id = typeof row.id === 'string' ? row.id : '';
+    const existing = typeof row.youtube_demo_url === 'string' ? row.youtube_demo_url : '';
+    if (!existing && id && demoMap[id]) {
+      return { ...row, youtube_demo_url: demoMap[id] };
+    }
+    return row;
+  });
+}
+
+async function syncDemoFallbackEntry(
+  db: AnySupabaseClient,
+  packId: string,
+  canonicalDemoUrl: string,
+  removeOnly = false,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const current = await readDemoFallbackMap(db);
+    const next: Record<string, string> = { ...current };
+    const hadKey = Object.prototype.hasOwnProperty.call(next, packId);
+
+    if (removeOnly || !canonicalDemoUrl) {
+      if (!hadKey) return { ok: true };
+      delete next[packId];
+    } else {
+      if (next[packId] === canonicalDemoUrl) return { ok: true };
+      next[packId] = canonicalDemoUrl;
+    }
+
+    const { error } = await db.from('store_settings').upsert(
+      {
+        key: PACK_DEMOS_SETTING_KEY,
+        value: next,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' },
+    );
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Unable to sync demo link.' };
+  }
+}
+
+async function clearAllDemoFallbacks(db: AnySupabaseClient): Promise<void> {
+  try {
+    await db.from('store_settings').upsert(
+      {
+        key: PACK_DEMOS_SETTING_KEY,
+        value: {},
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' },
+    );
+  } catch {
+    // ignore cleanup errors
   }
 }
 
@@ -983,7 +1076,9 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
   // 3. Public catalog fallback
   if (pathname === '/api/products' && method === 'GET') {
     const PUBLIC_EXTENDED =
-      'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+      'id, name, slug, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+    const PUBLIC_BASE_WITH_DEMO =
+      'id, name, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, published, sort_order, created_at, updated_at';
     const PUBLIC_BASE =
       'id, name, category, price, usd_price, cover, description, order_link, audio_url, published, sort_order, created_at, updated_at';
     const PUBLIC_MINIMAL =
@@ -998,45 +1093,33 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       );
 
     try {
-      const q = await runtime.publicSupabase
-        .from('music_packs')
-        .select(PUBLIC_EXTENDED)
-        .eq('published', true)
-        .order('sort_order', { ascending: true });
+      const tiers = [PUBLIC_EXTENDED, PUBLIC_BASE_WITH_DEMO, PUBLIC_BASE, PUBLIC_MINIMAL];
+      let loadedRows: Record<string, unknown>[] | null = null;
+      let lastError: { code?: string; message?: string } | null = null;
 
-      if (!q.error) {
-        return jsonResponse({ products: q.data || [] });
-      }
-
-      if (isMissingCol(q.error)) {
-        const fb = await runtime.publicSupabase
+      for (const columns of tiers) {
+        const resQuery = await runtime.publicSupabase
           .from('music_packs')
-          .select(PUBLIC_BASE)
+          .select(columns)
           .eq('published', true)
           .order('sort_order', { ascending: true });
 
-        if (!fb.error) {
-          return jsonResponse({ products: fb.data || [] });
+        if (!resQuery.error) {
+          loadedRows = (resQuery.data || []) as unknown as Record<string, unknown>[];
+          break;
         }
-
-        if (isMissingCol(fb.error)) {
-          const min = await runtime.publicSupabase
-            .from('music_packs')
-            .select(PUBLIC_MINIMAL)
-            .eq('published', true)
-            .order('sort_order', { ascending: true });
-
-          if (!min.error) {
-            return jsonResponse({ products: min.data || [] });
-          }
-
-          return jsonResponse({ error: min.error.message, products: [] }, 502);
+        lastError = resQuery.error;
+        if (!isMissingCol(resQuery.error)) {
+          break;
         }
-
-        return jsonResponse({ error: fb.error.message, products: [] }, 502);
       }
 
-      return jsonResponse({ error: q.error.message, products: [] }, 502);
+      if (loadedRows !== null) {
+        const demoMap = await readDemoFallbackMap(runtime.publicSupabase);
+        return jsonResponse({ products: mergeDemoFallback(loadedRows, demoMap) });
+      }
+
+      return jsonResponse({ error: lastError?.message || 'Unable to fetch catalog.', products: [] }, 502);
     } catch (err) {
       return jsonResponse(
         { error: err instanceof Error ? err.message : 'Unable to fetch catalog.', products: [] },
@@ -1843,7 +1926,10 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (error) {
         return jsonResponse({ error: error.message }, 400);
       }
-      return jsonResponse({ products: data || [] });
+      const demoMap = await readDemoFallbackMap(db);
+      return jsonResponse({
+        products: mergeDemoFallback((data || []) as Record<string, unknown>[], demoMap),
+      });
     }
 
     if (pathname === '/api/admin/products' && method === 'POST') {
@@ -1852,6 +1938,16 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (!name) {
         return jsonResponse({ error: 'Product name is required.' }, 400);
       }
+
+      const rawDemoInput = typeof body.youtube_demo_url === 'string' ? body.youtube_demo_url : '';
+      const parsedDemo = parseYouTubeUrl(rawDemoInput);
+      if (rawDemoInput.trim() && parsedDemo.status === 'invalid') {
+        return jsonResponse(
+          { error: parsedDemo.error || 'Please enter a valid YouTube video URL.' },
+          400,
+        );
+      }
+      const cleanDemoUrl = parsedDemo.canonicalUrl || '';
 
       const corePayload = {
         name,
@@ -1869,6 +1965,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
 
       const extendedPayload = {
         ...corePayload,
+        youtube_demo_url: cleanDemoUrl,
         slug: String(body.slug || ''),
         track_count: typeof body.track_count === 'number' ? body.track_count : null,
         ordering_enabled: body.ordering_enabled !== false,
@@ -1876,23 +1973,57 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         delivery_instructions: body.delivery_instructions ? String(body.delivery_instructions) : null,
       };
 
+      const isMissingColErr = (err: { code?: string; message?: string } | null) =>
+        Boolean(err && (err.code === 'PGRST204' || err.code === '42703' || /column/i.test(err.message || '')));
+
       let result = await db.from('music_packs').insert(extendedPayload).select().single();
+      let savedDemoColumn = !result.error;
       let warning: string | undefined;
 
-      if (
-        result.error &&
-        (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
-      ) {
-        result = await db.from('music_packs').insert(corePayload).select().single();
-        warning =
-          'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+      if (isMissingColErr(result.error)) {
+        result = await db
+          .from('music_packs')
+          .insert({ ...corePayload, youtube_demo_url: cleanDemoUrl })
+          .select()
+          .single();
+        savedDemoColumn = !result.error;
+
+        if (isMissingColErr(result.error)) {
+          result = await db.from('music_packs').insert(corePayload).select().single();
+          savedDemoColumn = false;
+        }
+
+        if (!result.error) {
+          warning =
+            'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+        }
       }
 
-      if (result.error) {
-        return jsonResponse({ error: result.error.message }, 400);
+      if (result.error || !result.data) {
+        return jsonResponse({ error: result.error?.message || 'Unable to create product.' }, 400);
       }
 
-      return jsonResponse({ product: result.data, warning }, 201);
+      const savedId = String((result.data as Record<string, unknown>).id || '');
+      if (savedId) {
+        if (savedDemoColumn) {
+          await syncDemoFallbackEntry(db, savedId, '', true);
+        } else {
+          const fbSync = await syncDemoFallbackEntry(db, savedId, cleanDemoUrl, false);
+          if (!fbSync.ok && cleanDemoUrl) {
+            warning = fbSync.error || 'Product saved, but YouTube demo link could not be saved.';
+          }
+        }
+      }
+
+      const finalProduct = {
+        ...(result.data as Record<string, unknown>),
+        youtube_demo_url:
+          typeof (result.data as Record<string, unknown>).youtube_demo_url === 'string'
+            ? (result.data as Record<string, unknown>).youtube_demo_url
+            : cleanDemoUrl,
+      };
+
+      return jsonResponse({ product: finalProduct, warning }, 201);
     }
 
     if (pathname.startsWith('/api/admin/products/') && method === 'PATCH') {
@@ -1901,6 +2032,20 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         return jsonResponse({ error: 'Product id is required.' }, 400);
       }
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+
+      const hasDemoField = 'youtube_demo_url' in body;
+      let cleanDemoUrl = '';
+      if (hasDemoField) {
+        const rawDemoInput = typeof body.youtube_demo_url === 'string' ? body.youtube_demo_url : '';
+        const parsedDemo = parseYouTubeUrl(rawDemoInput);
+        if (rawDemoInput.trim() && parsedDemo.status === 'invalid') {
+          return jsonResponse(
+            { error: parsedDemo.error || 'Please enter a valid YouTube video URL.' },
+            400,
+          );
+        }
+        cleanDemoUrl = parsedDemo.canonicalUrl || '';
+      }
 
       const coreUpdates: Record<string, unknown> = {};
       if ('name' in body) coreUpdates.name = String(body.name || '').trim();
@@ -1916,6 +2061,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if ('sort_order' in body) coreUpdates.sort_order = Number(body.sort_order || 0);
 
       const extendedUpdates: Record<string, unknown> = { ...coreUpdates };
+      if (hasDemoField) extendedUpdates.youtube_demo_url = cleanDemoUrl;
       if ('slug' in body) extendedUpdates.slug = String(body.slug || '');
       if ('track_count' in body)
         extendedUpdates.track_count = typeof body.track_count === 'number' ? body.track_count : null;
@@ -1928,32 +2074,74 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           ? String(body.delivery_instructions)
           : null;
 
+      const isMissingColErr = (err: { code?: string; message?: string } | null) =>
+        Boolean(err && (err.code === 'PGRST204' || err.code === '42703' || /column/i.test(err.message || '')));
+
       let result = await db
         .from('music_packs')
         .update(extendedUpdates)
         .eq('id', id)
         .select()
         .single();
+      let savedDemoColumn = !result.error && hasDemoField;
       let warning: string | undefined;
 
-      if (
-        result.error &&
-        (result.error.code === 'PGRST204' || /column/i.test(result.error.message))
-      ) {
-        result = await db
-          .from('music_packs')
-          .update(coreUpdates)
-          .eq('id', id)
-          .select()
-          .single();
-        warning = 'Updated core fields. Run the SQL migration to enable extended catalog columns.';
+      if (isMissingColErr(result.error)) {
+        if (hasDemoField) {
+          result = await db
+            .from('music_packs')
+            .update({ ...coreUpdates, youtube_demo_url: cleanDemoUrl })
+            .eq('id', id)
+            .select()
+            .single();
+          savedDemoColumn = !result.error;
+        }
+
+        if (!hasDemoField || isMissingColErr(result.error)) {
+          result = await db
+            .from('music_packs')
+            .update(coreUpdates)
+            .eq('id', id)
+            .select()
+            .single();
+          savedDemoColumn = false;
+        }
+
+        if (!result.error) {
+          warning = 'Updated core fields. Run the SQL migration to enable extended catalog columns.';
+        }
       }
 
-      if (result.error) {
-        return jsonResponse({ error: result.error.message }, 400);
+      if (result.error || !result.data) {
+        return jsonResponse({ error: result.error?.message || 'Unable to update product.' }, 400);
       }
 
-      return jsonResponse({ product: result.data, warning });
+      if (hasDemoField) {
+        if (savedDemoColumn) {
+          await syncDemoFallbackEntry(db, id, '', true);
+        } else {
+          const fbSync = await syncDemoFallbackEntry(db, id, cleanDemoUrl, false);
+          if (!fbSync.ok) {
+            return jsonResponse(
+              { error: fbSync.error || 'Could not update YouTube demo URL.' },
+              400,
+            );
+          }
+        }
+      }
+
+      const demoMap = hasDemoField ? null : await readDemoFallbackMap(db);
+      const existingDemo = (result.data as Record<string, unknown>).youtube_demo_url;
+      const resolvedDemo = hasDemoField
+        ? cleanDemoUrl
+        : typeof existingDemo === 'string'
+          ? existingDemo
+          : demoMap?.[id] || '';
+
+      return jsonResponse({
+        product: { ...(result.data as Record<string, unknown>), youtube_demo_url: resolvedDemo },
+        warning,
+      });
     }
 
     if (pathname.startsWith('/api/admin/products/') && method === 'DELETE') {
@@ -1965,6 +2153,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (error) {
         return jsonResponse({ error: error.message }, 400);
       }
+      await syncDemoFallbackEntry(db, id, '', true);
       return jsonResponse({ ok: true });
     }
 
@@ -1980,6 +2169,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       if (error) {
         return jsonResponse({ error: error.message }, 400);
       }
+      await clearAllDemoFallbacks(db);
       return jsonResponse({ ok: true });
     }
 

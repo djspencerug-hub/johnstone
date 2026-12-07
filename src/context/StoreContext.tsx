@@ -31,7 +31,7 @@ export interface ProductDiagnosticResult {
   ok: boolean;
   table: string;
   supabaseHost: string;
-  schemaTier: 'extended' | 'base' | 'minimal' | 'none';
+  schemaTier: 'extended' | 'base_with_demo' | 'base' | 'minimal' | 'none';
   status: number | null;
   statusText: string | null;
   count: number | null;
@@ -83,7 +83,9 @@ const defaultSettings: StoreSettings = {
 
 // Public storefront must NEVER select private fulfillment columns (drive, download_path, delivery_instructions)
 const PUBLIC_PRODUCT_COLUMNS_EXTENDED =
-  'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+  'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, youtube_demo_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+const PUBLIC_PRODUCT_COLUMNS_BASE_WITH_DEMO =
+  'id, name, category, price, usd_price, cover, description, order_link, audio_url, youtube_demo_url, published, sort_order, created_at, updated_at';
 const PUBLIC_PRODUCT_COLUMNS_BASE =
   'id, name, category, price, usd_price, cover, description, order_link, audio_url, published, sort_order, created_at, updated_at';
 const PUBLIC_PRODUCT_COLUMNS_MINIMAL =
@@ -189,8 +191,12 @@ export async function testSupabaseProductFetch(): Promise<ProductDiagnosticResul
     // keep raw SUPABASE_URL string
   }
 
-  const tiers: Array<{ tier: 'extended' | 'base' | 'minimal'; columns: string }> = [
+  const tiers: Array<{
+    tier: 'extended' | 'base_with_demo' | 'base' | 'minimal';
+    columns: string;
+  }> = [
     { tier: 'extended', columns: PUBLIC_PRODUCT_COLUMNS_EXTENDED },
+    { tier: 'base_with_demo', columns: PUBLIC_PRODUCT_COLUMNS_BASE_WITH_DEMO },
     { tier: 'base', columns: PUBLIC_PRODUCT_COLUMNS_BASE },
     { tier: 'minimal', columns: PUBLIC_PRODUCT_COLUMNS_MINIMAL },
   ];
@@ -411,63 +417,38 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     let lastSupabaseError: QueryErrorDetails | null = null;
 
     // 1. Try extended public columns directly via Supabase client (anon/user RLS)
+    const tiers: Array<{ name: string; columns: string }> = [
+      { name: 'supabase_extended', columns: PUBLIC_PRODUCT_COLUMNS_EXTENDED },
+      { name: 'supabase_base_with_demo', columns: PUBLIC_PRODUCT_COLUMNS_BASE_WITH_DEMO },
+      { name: 'supabase_base', columns: PUBLIC_PRODUCT_COLUMNS_BASE },
+      { name: 'supabase_minimal', columns: PUBLIC_PRODUCT_COLUMNS_MINIMAL },
+    ];
+
     try {
-      const extendedRes = await supabase
-        .from('music_packs')
-        .select(PUBLIC_PRODUCT_COLUMNS_EXTENDED)
-        .eq('published', true)
-        .order('sort_order', { ascending: true });
+      for (const tier of tiers) {
+        const res = await supabase
+          .from('music_packs')
+          .select(tier.columns)
+          .eq('published', true)
+          .order('sort_order', { ascending: true });
 
-      if (!extendedRes.error && Array.isArray(extendedRes.data)) {
-        return (extendedRes.data as Array<Partial<Product> & { id: string }>).map(normalizeProduct);
-      }
+        if (!res.error && Array.isArray(res.data)) {
+          return (res.data as unknown as Array<Partial<Product> & { id: string }>).map(
+            normalizeProduct,
+          );
+        }
 
-      if (extendedRes.error) {
-        lastSupabaseError = extendedRes.error;
-        if (isMissingColumnError(extendedRes.error)) {
-          console.warn('[StoreProvider] Extended music_packs columns missing; falling back to base schema.', {
-            code: extendedRes.error.code,
-            message: extendedRes.error.message,
-          });
-
-          const baseRes = await supabase
-            .from('music_packs')
-            .select(PUBLIC_PRODUCT_COLUMNS_BASE)
-            .eq('published', true)
-            .order('sort_order', { ascending: true });
-
-          if (!baseRes.error && Array.isArray(baseRes.data)) {
-            return (baseRes.data as Array<Partial<Product> & { id: string }>).map(normalizeProduct);
+        if (res.error) {
+          lastSupabaseError = res.error;
+          if (isMissingColumnError(res.error)) {
+            console.warn(`[StoreProvider] ${tier.name} columns missing; trying fallback tier.`, {
+              code: res.error.code,
+              message: res.error.message,
+            });
+            continue;
           }
-
-          if (baseRes.error) {
-            lastSupabaseError = baseRes.error;
-            if (isMissingColumnError(baseRes.error)) {
-              console.warn('[StoreProvider] Base music_packs columns missing; falling back to minimal schema.', {
-                code: baseRes.error.code,
-                message: baseRes.error.message,
-              });
-
-              const minRes = await supabase
-                .from('music_packs')
-                .select(PUBLIC_PRODUCT_COLUMNS_MINIMAL)
-                .eq('published', true)
-                .order('sort_order', { ascending: true });
-
-              if (!minRes.error && Array.isArray(minRes.data)) {
-                return (minRes.data as Array<Partial<Product> & { id: string }>).map(normalizeProduct);
-              }
-
-              if (minRes.error) {
-                lastSupabaseError = minRes.error;
-                logProductQueryFailure('supabase_minimal', minRes.error);
-              }
-            } else {
-              logProductQueryFailure('supabase_base', baseRes.error);
-            }
-          }
-        } else {
-          logProductQueryFailure('supabase_extended', extendedRes.error);
+          logProductQueryFailure(tier.name, res.error);
+          break;
         }
       }
     } catch (directErr) {
@@ -592,6 +573,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           } else if (Array.isArray(settingsRes.data)) {
             const nextSettings: StoreSettings = { ...defaultSettings };
+            let demoFallbackMap: Record<string, string> | null = null;
             for (const row of settingsRes.data) {
               if (row.key === 'whatsapp' && typeof row.value === 'string') {
                 nextSettings.whatsapp = row.value;
@@ -599,6 +581,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 nextSettings.preview_link = row.value;
               } else if (row.key === 'preview_enabled') {
                 nextSettings.preview_enabled = Boolean(row.value);
+              } else if (
+                row.key === 'pack_youtube_demos' &&
+                row.value &&
+                typeof row.value === 'object' &&
+                !Array.isArray(row.value)
+              ) {
+                demoFallbackMap = row.value as Record<string, string>;
               } else if (
                 resolvedAdminStatus === 'authorized' &&
                 row.key === 'private_notes' &&
@@ -614,6 +603,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                       : row.value;
                 }
               }
+            }
+            if (demoFallbackMap) {
+              setProducts((prev) =>
+                prev.map((item) =>
+                  !item.youtube_demo_url &&
+                  typeof demoFallbackMap?.[item.id] === 'string' &&
+                  demoFallbackMap[item.id]
+                    ? { ...item, youtube_demo_url: demoFallbackMap[item.id] }
+                    : item,
+                ),
+              );
             }
             setSettings(nextSettings);
             document.documentElement.style.setProperty(
