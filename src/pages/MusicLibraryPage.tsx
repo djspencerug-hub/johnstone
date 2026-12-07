@@ -19,14 +19,9 @@ import type { Product, SectionSlug } from '../types/store';
 interface MusicLibraryPageProps {
   onNavigate: (route: SectionSlug, query?: string) => void;
   onOrder: (product: Product) => void;
-  onWatchDemo?: (product: Product) => void;
 }
 
-export function MusicLibraryPage({
-  onNavigate,
-  onOrder,
-  onWatchDemo,
-}: MusicLibraryPageProps) {
+export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps) {
   const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } =
     useStore();
   const [search, setSearch] = useState('');
@@ -243,7 +238,6 @@ export function MusicLibraryPage({
               key={product.id}
               product={product}
               onOrder={onOrder}
-              onWatchDemo={onWatchDemo}
               index={index}
             />
           ))}

@@ -5,7 +5,6 @@ import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { CheckoutModal } from './components/CheckoutModal';
-import { YouTubeDemoModal } from './components/YouTubeDemoModal';
 import { HomePage } from './pages/HomePage';
 import { DjDropsPage } from './pages/DjDropsPage';
 import { MusicLibraryPage } from './pages/MusicLibraryPage';
@@ -80,11 +79,9 @@ const ROUTE_PATHS: Record<SectionSlug, string> = {
 function StoreShell() {
   const [route, setRoute] = useState<SectionSlug>(resolveRouteFromLocation);
   const [checkoutProduct, setCheckoutProduct] = useState<Product | null>(null);
-  const [activeDemoProduct, setActiveDemoProduct] = useState<Product | null>(null);
 
   const navigate = useCallback((nextRoute: SectionSlug, query?: string) => {
     setRoute(nextRoute);
-    setActiveDemoProduct(null);
     const basePath = ROUTE_PATHS[nextRoute] || '/';
     const targetUrl = query ? `${basePath}?${query}` : basePath;
     if (window.location.pathname + window.location.search !== targetUrl) {
@@ -95,7 +92,6 @@ function StoreShell() {
 
   const handleOrderProduct = useCallback(
     (product: Product) => {
-      setActiveDemoProduct(null);
       setCheckoutProduct(product);
       navigate('checkout', `pack=${encodeURIComponent(product.id)}`);
     },
@@ -131,22 +127,12 @@ function StoreShell() {
       />
 
       <main className="flex-1 pb-12">
-        {route === 'home' && (
-          <HomePage
-            onNavigate={navigate}
-            onOrder={handleOrderProduct}
-            onWatchDemo={setActiveDemoProduct}
-          />
-        )}
+        {route === 'home' && <HomePage onNavigate={navigate} onOrder={handleOrderProduct} />}
         {route === 'dj-drops' && (
           <DjDropsPage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'music-library' && (
-          <MusicLibraryPage
-            onNavigate={navigate}
-            onOrder={handleOrderProduct}
-            onWatchDemo={setActiveDemoProduct}
-          />
+          <MusicLibraryPage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'dj-software' && (
           <DjSoftwarePage onNavigate={navigate} onOrder={handleOrderProduct} />
@@ -160,10 +146,6 @@ function StoreShell() {
 
       <Footer onNavigate={navigate} />
       <AudioPlayerBar />
-      <YouTubeDemoModal
-        product={activeDemoProduct}
-        onClose={() => setActiveDemoProduct(null)}
-      />
       <CheckoutModal
         product={null}
         onClose={() => setCheckoutProduct(null)}

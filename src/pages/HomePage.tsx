@@ -16,10 +16,9 @@ import type { Product, SectionSlug } from '../types/store';
 interface HomePageProps {
   onNavigate: (route: SectionSlug) => void;
   onOrder: (product: Product) => void;
-  onWatchDemo?: (product: Product) => void;
 }
 
-export function HomePage({ onNavigate, onOrder, onWatchDemo }: HomePageProps) {
+export function HomePage({ onNavigate, onOrder }: HomePageProps) {
   const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } =
     useStore();
 
@@ -264,7 +263,6 @@ export function HomePage({ onNavigate, onOrder, onWatchDemo }: HomePageProps) {
                 key={product.id}
                 product={product}
                 onOrder={onOrder}
-                onWatchDemo={onWatchDemo}
                 index={index}
               />
             ))}
