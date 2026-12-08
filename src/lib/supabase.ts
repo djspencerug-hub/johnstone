@@ -74,6 +74,7 @@ export function normalizeProduct(raw: Partial<Product> & { id: string }): Produc
     cover: raw.cover != null ? String(raw.cover) : '',
     description: raw.description != null ? String(raw.description) : '',
     drive: raw.drive != null ? String(raw.drive) : '',
+    delivery_links: Array.isArray(raw.delivery_links) ? raw.delivery_links : [],
     order_link: raw.order_link != null ? String(raw.order_link) : '',
     audio_url: raw.audio_url != null ? String(raw.audio_url) : '',
     youtube_demo_url: raw.youtube_demo_url != null ? String(raw.youtube_demo_url) : '',
@@ -83,6 +84,18 @@ export function normalizeProduct(raw: Partial<Product> & { id: string }): Produc
     delivery_instructions: raw.delivery_instructions ?? null,
     published: raw.published !== false,
     sort_order: Number.isFinite(Number(raw.sort_order)) ? Number(raw.sort_order) : 0,
+    historical_download_clicks: Number.isFinite(Number(raw.historical_download_clicks))
+      ? Math.max(0, Math.round(Number(raw.historical_download_clicks)))
+      : 0,
+    new_download_clicks: Number.isFinite(Number(raw.new_download_clicks))
+      ? Math.max(0, Math.round(Number(raw.new_download_clicks)))
+      : 0,
+    download_clicks_total: Number.isFinite(Number(raw.download_clicks_total))
+      ? Math.max(0, Math.round(Number(raw.download_clicks_total)))
+      : 0,
+    copy_link_clicks_total: Number.isFinite(Number(raw.copy_link_clicks_total))
+      ? Math.max(0, Math.round(Number(raw.copy_link_clicks_total)))
+      : 0,
     created_at: raw.created_at,
     updated_at: raw.updated_at,
   };

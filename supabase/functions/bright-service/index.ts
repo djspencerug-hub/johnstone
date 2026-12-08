@@ -197,6 +197,8 @@ Deno.serve(async (req) => {
 
     const {
       pack_id,
+      bundle_id,
+      item_type: rawItemType,
       customer_name,
       customer_email,
       customer_phone,
@@ -205,13 +207,17 @@ Deno.serve(async (req) => {
       return_url,
     } = body as Record<string, unknown>;
 
+    const isMegaBundle =
+      Boolean(bundle_id && typeof bundle_id === "string" && bundle_id.trim()) ||
+      String(rawItemType || "").trim() === "mega_bundle";
+
     if (
-      !pack_id ||
+      (!pack_id && !bundle_id) ||
       typeof customer_name !== "string" ||
       !customer_name.trim()
     ) {
       return respond(
-        { error: "Music pack ID and customer name are required." },
+        { error: "Product or Mega Bundle ID and customer name are required." },
         400,
       );
     }
@@ -230,42 +236,91 @@ Deno.serve(async (req) => {
 
     const requestedCurrency = normalizeCurrencyCode(rawRequestedCurrency);
 
-    let pack: Record<string, unknown> | null = null;
-    let packError: { message?: string } | null = null;
+    let itemTitle = "";
+    let itemId = "";
+    let itemType: "product" | "mega_bundle" = "product";
+    let primaryPrice: { amount: number; currency: string } | null = null;
+    let usdFallbackPrice: { amount: number; currency: string } | null = null;
 
-    const fullPackLookup = await db
-      .from("music_packs")
-      .select("id, name, price, usd_price, published")
-      .eq("id", pack_id)
-      .eq("published", true)
-      .single();
+    if (isMegaBundle) {
+      const targetBundleId = String(bundle_id || "").trim();
+      const { data: bundleRow, error: bundleErr } = await db
+        .from("mega_bundles")
+        .select("id, name, price_ugx, is_active")
+        .eq("id", targetBundleId)
+        .eq("is_active", true)
+        .maybeSingle();
 
-    if (!fullPackLookup.error && fullPackLookup.data) {
-      pack = fullPackLookup.data as Record<string, unknown>;
-    } else if (fullPackLookup.error && /usd_price|column/i.test(fullPackLookup.error.message)) {
-      const legacyLookup = await db
+      if (bundleErr || !bundleRow) {
+        return respond({ error: "Mega Bundle not found or inactive." }, 404);
+      }
+
+      const { count: linkCount, error: linkErr } = await db
+        .from("mega_bundle_links")
+        .select("id", { count: "exact", head: true })
+        .eq("bundle_id", targetBundleId);
+
+      if (linkErr || !linkCount || linkCount < 1) {
+        return respond(
+          { error: "This Mega Bundle has no download links configured yet." },
+          400,
+        );
+      }
+
+      const bundlePriceUgx = Math.round(Number(bundleRow.price_ugx || 0));
+      if (!Number.isFinite(bundlePriceUgx) || bundlePriceUgx <= 0) {
+        return respond(
+          { error: "This Mega Bundle does not have a valid UGX price configured." },
+          400,
+        );
+      }
+
+      itemType = "mega_bundle";
+      itemId = String(bundleRow.id);
+      itemTitle = String(bundleRow.name || "Custom Mega Bundle").trim();
+      primaryPrice = { amount: bundlePriceUgx, currency: "UGX" };
+    } else {
+      let pack: Record<string, unknown> | null = null;
+      let packError: { message?: string } | null = null;
+
+      const fullPackLookup = await db
         .from("music_packs")
-        .select("id, name, price, published")
+        .select("id, name, price, usd_price, published")
         .eq("id", pack_id)
         .eq("published", true)
         .single();
-      pack = (legacyLookup.data as Record<string, unknown> | null) || null;
-      packError = legacyLookup.error;
-    } else {
-      packError = fullPackLookup.error;
+
+      if (!fullPackLookup.error && fullPackLookup.data) {
+        pack = fullPackLookup.data as Record<string, unknown>;
+      } else if (fullPackLookup.error && /usd_price|column/i.test(fullPackLookup.error.message)) {
+        const legacyLookup = await db
+          .from("music_packs")
+          .select("id, name, price, published")
+          .eq("id", pack_id)
+          .eq("published", true)
+          .single();
+        pack = (legacyLookup.data as Record<string, unknown> | null) || null;
+        packError = legacyLookup.error;
+      } else {
+        packError = fullPackLookup.error;
+      }
+
+      if (packError || !pack) {
+        return respond({ error: "Music pack not found." }, 404);
+      }
+
+      itemType = "product";
+      itemId = String(pack.id);
+      itemTitle = String(pack.name || "Digital Pack").trim();
+      primaryPrice = parseStoredPrice(pack.price, "UGX");
+      usdFallbackPrice = parseStoredPrice(pack.usd_price, "USD");
     }
 
-    if (packError || !pack) {
-      return respond({ error: "Music pack not found." }, 404);
-    }
-
-    const primaryPrice = parseStoredPrice(pack.price, "UGX");
-    const usdFallbackPrice = parseStoredPrice(pack.usd_price, "USD");
     const basePrice = primaryPrice || usdFallbackPrice;
 
     if (!basePrice) {
       return respond(
-        { error: "This pack does not have a valid checkout price configured." },
+        { error: "This item does not have a valid checkout price configured." },
         400,
       );
     }
@@ -293,21 +348,42 @@ Deno.serve(async (req) => {
       }
     }
 
-    const buildOrderRow = (amt: number, curr: string) => ({
-      pack_id: pack!.id,
-      pack_name: pack!.name,
-      amount: amt,
-      currency: curr,
-      customer_name: customer_name.trim(),
-      customer_email: customer_email ? String(customer_email).trim() : null,
-      customer_phone: customer_phone ? String(customer_phone).trim() : null,
-    });
+    const buildOrderRow = (amt: number, curr: string, legacyMinimal = false) => {
+      const base: Record<string, unknown> = {
+        pack_id: itemType === "product" ? itemId : null,
+        pack_name: itemTitle,
+        amount: amt,
+        currency: curr,
+        customer_name: customer_name.trim(),
+        customer_email: customer_email ? String(customer_email).trim() : null,
+        customer_phone: customer_phone ? String(customer_phone).trim() : null,
+      };
+      if (!legacyMinimal) {
+        base.product_name = itemTitle;
+        base.item_type = itemType;
+        if (itemType === "mega_bundle") {
+          base.bundle_id = itemId;
+        }
+      }
+      return base;
+    };
 
     let orderInsert = await db
       .from("payment_orders")
-      .insert(buildOrderRow(finalAmount, finalCurrency))
+      .insert(buildOrderRow(finalAmount, finalCurrency, false))
       .select("id")
       .single();
+
+    if (
+      orderInsert.error &&
+      /product_name|bundle_id|item_type|PGRST204|column/i.test(orderInsert.error.message || "")
+    ) {
+      orderInsert = await db
+        .from("payment_orders")
+        .insert(buildOrderRow(finalAmount, finalCurrency, true))
+        .select("id")
+        .single();
+    }
 
     // Handle legacy Supabase schemas where payment_orders.amount is integer/bigint
     if (
@@ -318,7 +394,7 @@ Deno.serve(async (req) => {
       finalAmount = wholeAmount;
       orderInsert = await db
         .from("payment_orders")
-        .insert(buildOrderRow(finalAmount, finalCurrency))
+        .insert(buildOrderRow(finalAmount, finalCurrency, false))
         .select("id")
         .single();
     }
@@ -333,7 +409,7 @@ Deno.serve(async (req) => {
       finalAmount = Math.max(1, Math.round(basePrice.amount));
       orderInsert = await db
         .from("payment_orders")
-        .insert(buildOrderRow(finalAmount, finalCurrency))
+        .insert(buildOrderRow(finalAmount, finalCurrency, false))
         .select("id")
         .single();
     }
@@ -360,7 +436,7 @@ Deno.serve(async (req) => {
       JSON.stringify({
         amount: amt,
         currency: curr,
-        description: `One Music Store - ${pack!.name}`,
+        description: `One Music Store - ${itemTitle}`,
         customer_name: customer_name.trim(),
         customer_email: customer_email ? String(customer_email).trim() : undefined,
         customer_phone: customer_phone ? String(customer_phone).trim() : undefined,
@@ -368,7 +444,8 @@ Deno.serve(async (req) => {
         external_order_id: order.id,
         metadata: {
           order_id: order.id,
-          pack_id: pack!.id,
+          item_type: itemType,
+          ...(itemType === "mega_bundle" ? { bundle_id: itemId } : { pack_id: itemId }),
           ...(cleanMethod ? { payment_method: cleanMethod } : {}),
         },
       });
@@ -481,6 +558,7 @@ Deno.serve(async (req) => {
       success: true,
       order_id: order.id,
       order_reference: order.id,
+      item_type: itemType,
       transaction_id: transactionId,
       currency: finalCurrency,
       amount: finalAmount,

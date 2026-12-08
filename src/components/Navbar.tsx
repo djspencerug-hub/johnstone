@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Menu, Search, X } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackSearchQuery } from '../lib/analytics';
+import { matchesProductSearch } from '../lib/supabase';
 import type { SectionSlug } from '../types/store';
 
 interface NavbarProps {
@@ -17,9 +19,30 @@ const NAV_ITEMS: { id: SectionSlug; label: string; href: string }[] = [
 ];
 
 export function Navbar({ currentRoute, onNavigate }: NavbarProps) {
-  const { searchQuery, setSearchQuery } = useStore();
+  const { searchQuery, setSearchQuery, products, megaBundles } = useStore();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [expandableSearchOpen, setExpandableSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2 || currentRoute === 'admin') return;
+    const timer = window.setTimeout(() => {
+      const q = trimmed.toLowerCase();
+      const matchedProducts = products.filter(
+        (p) => p.published && matchesProductSearch(p, trimmed),
+      ).length;
+      const matchedBundles = megaBundles.filter(
+        (b) =>
+          b.is_active &&
+          b.show_on_storefront &&
+          b.price_ugx > 0 &&
+          b.link_count > 0 &&
+          `${b.name} ${b.description} mega bundle`.toLowerCase().includes(q),
+      ).length;
+      trackSearchQuery(trimmed, matchedProducts + matchedBundles);
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, products, megaBundles, currentRoute]);
 
   useEffect(() => {
     if (!mobileOpen && !expandableSearchOpen) return;

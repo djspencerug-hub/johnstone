@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Disc3, Loader2, Mic2, Monitor, Pause, Play, AlertCircle } from 'lucide-react';
 import { useAudioPlayer } from '../context/AudioContext';
+import { trackAnalyticsEvent } from '../lib/analytics';
 import {
   isDjDropsProduct,
   isDjSoftwareProduct,
@@ -28,6 +29,7 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
   const { currentTrack, isPlaying, isLoading, error, currentTime, duration, playTrack, seek } =
     useAudioPlayer();
   const [imgFailed, setImgFailed] = useState(false);
+  const cardRef = useRef<HTMLElement | null>(null);
 
   const coverUrl = sanitizeHttpUrl(product.cover);
   const audioUrl = sanitizeHttpUrl(product.audio_url);
@@ -41,8 +43,39 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
   const isThisLoading = isThisTrack && isLoading;
   const hasTrackError = isThisTrack && Boolean(error);
 
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          trackAnalyticsEvent({
+            event_type: 'product_impression',
+            item_type: 'product',
+            item_id: product.id,
+            item_name: product.name,
+            category: product.category,
+          });
+          observer.disconnect();
+        }
+      },
+      { threshold: 0.4 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [product.id, product.name, product.category]);
+
   const handleToggleAudio = () => {
     if (!audioUrl) return;
+    if (!isThisPlaying) {
+      trackAnalyticsEvent({
+        event_type: 'audio_preview',
+        item_type: 'product',
+        item_id: product.id,
+        item_name: product.name,
+        category: product.category,
+      });
+    }
     playTrack({
       id: product.id,
       title: product.name,
@@ -52,11 +85,40 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
     });
   };
 
+  const handleOrderClick = () => {
+    trackAnalyticsEvent(
+      {
+        event_type: 'product_click',
+        item_type: 'product',
+        item_id: product.id,
+        item_name: product.name,
+        category: product.category,
+        amount: priceInfo.amount ?? undefined,
+        currency: priceInfo.currency,
+      },
+      { flushNow: true },
+    );
+    trackAnalyticsEvent(
+      {
+        event_type: 'buy_now_click',
+        item_type: 'product',
+        item_id: product.id,
+        item_name: product.name,
+        category: product.category,
+        amount: priceInfo.amount ?? undefined,
+        currency: priceInfo.currency,
+      },
+      { flushNow: true },
+    );
+    onOrder(product);
+  };
+
   const progressPct =
     isThisTrack && duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   return (
     <motion.article
+      ref={cardRef}
       initial={prefersReducedMotion ? false : { opacity: 0, y: 14 }}
       whileInView={prefersReducedMotion ? undefined : { opacity: 1, y: 0 }}
       whileHover={prefersReducedMotion ? undefined : { y: -2 }}
@@ -204,7 +266,7 @@ export function ProductCard({ product, onOrder, index = 0 }: ProductCardProps) {
           <button
             type="button"
             disabled={!orderingEnabled}
-            onClick={() => onOrder(product)}
+            onClick={handleOrderClick}
             className={`inline-flex min-h-[40px] items-center justify-center rounded-lg px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
               orderingEnabled
                 ? 'bg-blue-600 text-white hover:bg-blue-500 cursor-pointer'

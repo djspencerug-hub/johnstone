@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Mic2 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackSearchQuery } from '../lib/analytics';
+import { normalizeSortMode, sortCatalogProducts } from '../lib/popularity';
 import {
   isDjDropsProduct,
   matchesProductSearch,
-  parsePriceInfo,
   sanitizeHttpUrl,
 } from '../lib/supabase';
 import { Breadcrumb, type BreadcrumbItem } from '../components/Breadcrumb';
@@ -22,10 +23,19 @@ interface DjDropsPageProps {
 }
 
 export function DjDropsPage({ onNavigate, onOrder }: DjDropsPageProps) {
-  const { products, loading, error, searchQuery, setSearchQuery, refreshStore } = useStore();
+  const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } = useStore();
   const [search, setSearch] = useState('');
   const [activeFilter, setActiveFilter] = useState<string>('All');
-  const [sortBy, setSortBy] = useState<SortOption>('featured');
+  const [sortBy, setSortBy] = useState<SortOption>(() =>
+    normalizeSortMode(settings.default_sort_mode),
+  );
+  const userChangedSortRef = useRef(false);
+
+  useEffect(() => {
+    if (!userChangedSortRef.current) {
+      setSortBy(normalizeSortMode(settings.default_sort_mode));
+    }
+  }, [settings.default_sort_mode]);
 
   const allDrops = useMemo(
     () => products.filter((p) => p.published && isDjDropsProduct(p)),
@@ -78,25 +88,17 @@ export function DjDropsPage({ onNavigate, onOrder }: DjDropsPageProps) {
       return matchesFilter && matchesLocal && matchesGlobal;
     });
 
-    if (sortBy === 'az') {
-      return [...list].sort((a, b) => a.name.localeCompare(b.name));
-    }
-    if (sortBy === 'price-asc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        return pa - pb;
-      });
-    }
-    if (sortBy === 'price-desc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? -1;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? -1;
-        return pb - pa;
-      });
-    }
-    return list;
+    return sortCatalogProducts(list, sortBy);
   }, [allDrops, search, searchQuery, activeFilter, sortBy]);
+
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      trackSearchQuery(trimmed, drops.length, '/dj-drops');
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [search, drops.length]);
 
   const breadcrumbItems = useMemo<BreadcrumbItem[]>(() => {
     const base: BreadcrumbItem[] = [
@@ -139,7 +141,10 @@ export function DjDropsPage({ onNavigate, onOrder }: DjDropsPageProps) {
           searchPlaceholder="Search DJ drops & voiceover packages..."
           searchAriaLabel="Search DJ drops"
           sortBy={sortBy}
-          onSortChange={setSortBy}
+          onSortChange={(nextSort) => {
+            userChangedSortRef.current = true;
+            setSortBy(nextSort);
+          }}
           filters={filters}
           activeFilter={activeFilter}
           onFilterChange={setActiveFilter}

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Check,
   CheckCircle2,
   Copy,
@@ -10,6 +11,7 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  Layers,
   Loader2,
   LogOut,
   MessageCircle,
@@ -40,10 +42,12 @@ import {
   ProductFormModal,
   type AdminCategoryTab,
 } from '../components/admin/ProductFormModal';
+import { MegaBundleManager } from '../components/admin/MegaBundleManager';
+import { AnalyticsDashboard } from '../components/admin/AnalyticsDashboard';
 import { parseYouTubeUrl } from '../lib/youtube';
-import type { PaymentEvent, PaymentOrder, Product } from '../types/store';
+import type { PaymentEvent, PaymentOrder, Product, StoreSortMode } from '../types/store';
 
-type AdminTab = 'overview' | 'drops' | 'library' | 'software' | 'orders' | 'settings';
+type AdminTab = 'overview' | 'analytics' | 'drops' | 'library' | 'software' | 'bundles' | 'orders' | 'settings';
 
 interface DiagnosticsResult {
   dnsResolved: boolean;
@@ -119,6 +123,9 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
   const [previewEnabledInput, setPreviewEnabledInput] = useState(settings.preview_enabled);
   const [notesInput, setNotesInput] = useState(settings.private_notes || '');
   const [accentInput, setAccentInput] = useState(settings.accent || '#3b82f6');
+  const [defaultSortModeInput, setDefaultSortModeInput] = useState<StoreSortMode>(
+    settings.default_sort_mode || 'most_popular',
+  );
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -129,6 +136,7 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
     setPreviewEnabledInput(settings.preview_enabled);
     setNotesInput(settings.private_notes || '');
     setAccentInput(settings.accent || '#3b82f6');
+    setDefaultSortModeInput(settings.default_sort_mode || 'most_popular');
   }, [settings]);
 
   const [visitChecked, setVisitChecked] = useState(false);
@@ -409,6 +417,7 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
             { key: 'preview_enabled', value: Boolean(cleanPreview && previewEnabledInput) },
             { key: 'private_notes', value: notesInput },
             { key: 'accent', value: accentInput },
+            { key: 'default_sort_mode', value: defaultSortModeInput },
           ],
         }),
       });
@@ -916,9 +925,11 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
       <div className="mt-5 flex flex-wrap gap-2 border-b border-[#232734] pb-4">
         {[
           { id: 'overview', label: 'Overview', icon: Activity },
+          { id: 'analytics', label: 'Analytics & Ranking', icon: BarChart3 },
           { id: 'drops', label: 'DJ Drops', icon: Mic2 },
           { id: 'library', label: 'Music Library', icon: Disc3 },
           { id: 'software', label: 'DJ Software', icon: Monitor },
+          { id: 'bundles', label: 'Mega Bundle Manager', icon: Layers },
           { id: 'orders', label: 'Orders & Delivery', icon: ShoppingBag },
           { id: 'settings', label: 'Settings & Security', icon: Settings },
         ].map((tabItem) => {
@@ -1201,12 +1212,23 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
           </div>
         )}
 
+        {activeTab === 'analytics' && (
+          <AnalyticsDashboard accessToken={session.access_token} />
+        )}
+
         {activeTab === 'drops' &&
           renderProductTable(dropsList, 'drops', 'DJ Drops & Voiceovers')}
         {activeTab === 'library' &&
           renderProductTable(libraryList, 'library', 'Music Library')}
         {activeTab === 'software' &&
           renderProductTable(softwareList, 'software', 'DJ Software')}
+        {activeTab === 'bundles' && (
+          <MegaBundleManager
+            accessToken={session.access_token}
+            onStorefrontRefresh={refreshStore}
+            onNotify={setActionBanner}
+          />
+        )}
 
         {activeTab === 'orders' && (
           <div className="space-y-4">
@@ -1377,6 +1399,27 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                     />
                   ))}
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="set-sort-mode" className="block text-xs font-medium text-zinc-300">
+                  Default Storefront Catalog Order
+                </label>
+                <select
+                  id="set-sort-mode"
+                  value={defaultSortModeInput}
+                  onChange={(e) => setDefaultSortModeInput(e.target.value as StoreSortMode)}
+                  className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100"
+                >
+                  <option value="most_popular">Most Popular (Automatic Download Clicks Ranking)</option>
+                  <option value="manual">Featured / Manual Order</option>
+                  <option value="newest">Newest Additions First</option>
+                  <option value="price_asc">Price: Low to High</option>
+                  <option value="price_desc">Price: High to Low</option>
+                </select>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Most Popular automatically orders Music Library packs and Mega Bundles by accumulated download-click popularity while preserving all 0-click items cleanly.
+                </p>
               </div>
 
               <div>

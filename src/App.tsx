@@ -13,7 +13,8 @@ import { SupportPage } from './pages/SupportPage';
 import { AdminPage } from './pages/AdminPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { loadPendingOrder } from './lib/pendingOrder';
-import type { Product, SectionSlug } from './types/store';
+import { trackPageView } from './lib/analytics';
+import type { MegaBundlePublic, Product, SectionSlug } from './types/store';
 
 const GATEWAY_RETURN_WINDOW_MS = 30 * 60 * 1000;
 
@@ -79,6 +80,7 @@ const ROUTE_PATHS: Record<SectionSlug, string> = {
 function StoreShell() {
   const [route, setRoute] = useState<SectionSlug>(resolveRouteFromLocation);
   const [checkoutProduct, setCheckoutProduct] = useState<Product | null>(null);
+  const [checkoutBundle, setCheckoutBundle] = useState<MegaBundlePublic | null>(null);
 
   const navigate = useCallback((nextRoute: SectionSlug, query?: string) => {
     setRoute(nextRoute);
@@ -92,8 +94,18 @@ function StoreShell() {
 
   const handleOrderProduct = useCallback(
     (product: Product) => {
+      setCheckoutBundle(null);
       setCheckoutProduct(product);
       navigate('checkout', `pack=${encodeURIComponent(product.id)}`);
+    },
+    [navigate],
+  );
+
+  const handleOrderBundle = useCallback(
+    (bundle: MegaBundlePublic) => {
+      setCheckoutProduct(null);
+      setCheckoutBundle(bundle);
+      navigate('checkout', `bundle=${encodeURIComponent(bundle.id)}`);
     },
     [navigate],
   );
@@ -107,6 +119,10 @@ function StoreShell() {
       document.head.appendChild(robotsMeta);
     }
     robotsMeta.content = route === 'admin' ? 'noindex, nofollow' : 'index, follow';
+    if (route !== 'admin') {
+      const path = `${ROUTE_PATHS[route] || '/'}${window.location.search || ''}`;
+      trackPageView(path);
+    }
   }, [route]);
 
   useEffect(() => {
@@ -127,18 +143,32 @@ function StoreShell() {
       />
 
       <main className="flex-1 pb-12">
-        {route === 'home' && <HomePage onNavigate={navigate} onOrder={handleOrderProduct} />}
+        {route === 'home' && (
+          <HomePage
+            onNavigate={navigate}
+            onOrder={handleOrderProduct}
+            onOrderBundle={handleOrderBundle}
+          />
+        )}
         {route === 'dj-drops' && (
           <DjDropsPage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'music-library' && (
-          <MusicLibraryPage onNavigate={navigate} onOrder={handleOrderProduct} />
+          <MusicLibraryPage
+            onNavigate={navigate}
+            onOrder={handleOrderProduct}
+            onOrderBundle={handleOrderBundle}
+          />
         )}
         {route === 'dj-software' && (
           <DjSoftwarePage onNavigate={navigate} onOrder={handleOrderProduct} />
         )}
         {route === 'checkout' && (
-          <CheckoutPage initialProduct={checkoutProduct} onNavigate={navigate} />
+          <CheckoutPage
+            initialProduct={checkoutProduct}
+            initialBundle={checkoutBundle}
+            onNavigate={navigate}
+          />
         )}
         {(route === 'support' || route === 'order-status') && <SupportPage />}
         {route === 'admin' && <AdminPage onBackToStore={() => navigate('home')} />}

@@ -13,6 +13,8 @@ import {
   Search,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackAnalyticsEvent } from '../lib/analytics';
+import { UnlockedDeliveryLinks } from '../components/UnlockedDeliveryLinks';
 import {
   clearPendingOrder,
   loadPendingOrder,
@@ -23,19 +25,25 @@ import {
   buildWhatsAppUrl,
   DEFAULT_SUPPORT_EMAIL,
 } from '../lib/supabase';
+import type { DeliveryLinkItem } from '../types/store';
 
 interface LookupResponse {
   found: boolean;
   order?: {
     order_reference: string;
+    item_type?: 'product' | 'mega_bundle' | string;
+    pack_id?: string | null;
+    bundle_id?: string | null;
     product_name: string;
     amount: number;
     currency: string;
     status: string;
     download_locked?: boolean;
     has_download_file?: boolean;
+    has_storage_file?: boolean;
     is_external_redirect?: boolean;
     direct_redirect_url?: string | null;
+    delivery_links?: DeliveryLinkItem[];
     delivery_status?: string;
     download_url?: string | null;
     delivery_instructions?: string | null;
@@ -177,8 +185,11 @@ export function SupportPage() {
           if (
             normalized === 'paid' &&
             !data.order.download_locked &&
-            (data.order.direct_redirect_url || data.order.download_url) &&
-            data.order.has_download_file !== false
+            (data.order.direct_redirect_url ||
+              data.order.download_url ||
+              (Array.isArray(data.order.delivery_links) && data.order.delivery_links.length > 0)) &&
+            (data.order.has_download_file !== false ||
+              (Array.isArray(data.order.delivery_links) && data.order.delivery_links.length > 0))
           ) {
             setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
           } else if (normalized !== 'paid') {
@@ -207,13 +218,18 @@ export function SupportPage() {
 
   const currentOrder = lookupResult?.order;
   const currentStatus = normalizeStatus(currentOrder?.status);
+  const currentDeliveryLinks = Array.isArray(currentOrder?.delivery_links)
+    ? currentOrder.delivery_links
+    : [];
+  const hasDeliveryLinks = currentDeliveryLinks.length > 0;
   const isVerifiedPaid = Boolean(
     currentOrder &&
       currentStatus === 'paid' &&
       !currentOrder.download_locked &&
-      (currentOrder.download_url || currentOrder.direct_redirect_url),
+      (currentOrder.download_url || currentOrder.direct_redirect_url || hasDeliveryLinks),
   );
-  const hasDownloadFile = currentOrder?.has_download_file !== false;
+  const hasDownloadFile = currentOrder?.has_download_file !== false || hasDeliveryLinks;
+  const hasStorageFile = Boolean(currentOrder?.has_storage_file);
   const isDriveRedirect = Boolean(
     currentOrder?.is_external_redirect || currentOrder?.direct_redirect_url,
   );
@@ -412,6 +428,19 @@ export function SupportPage() {
 
   const handleStartDownload = async () => {
     if (!currentOrder?.download_url && !currentOrder?.direct_redirect_url) return;
+    const resolvedItemId =
+      currentOrder.item_type === 'mega_bundle' ? currentOrder.bundle_id : currentOrder.pack_id;
+    trackAnalyticsEvent(
+      {
+        event_type: 'download_click',
+        item_type: currentOrder.item_type === 'mega_bundle' ? 'mega_bundle' : 'product',
+        item_id: resolvedItemId || undefined,
+        item_name: currentOrder.product_name,
+        category: currentOrder.item_type === 'mega_bundle' ? 'Mega Bundle' : undefined,
+        metadata: { order_reference: currentOrder.order_reference },
+      },
+      { flushNow: true },
+    );
     await startDownloadForOrder(
       currentOrder.download_url || '',
       currentOrder.product_name || 'pack',
@@ -423,6 +452,7 @@ export function SupportPage() {
     if (
       !isVerifiedPaid ||
       !hasDownloadFile ||
+      hasDeliveryLinks ||
       (!currentOrder?.download_url && !currentOrder?.direct_redirect_url) ||
       !currentOrder?.order_reference
     ) {
@@ -460,6 +490,7 @@ export function SupportPage() {
   }, [
     isVerifiedPaid,
     hasDownloadFile,
+    hasDeliveryLinks,
     currentOrder?.download_url,
     currentOrder?.direct_redirect_url,
     currentOrder?.order_reference,
@@ -687,12 +718,49 @@ export function SupportPage() {
                 )}
               </div>
 
-              {isVerifiedPaid && (currentOrder.download_url || currentOrder.direct_redirect_url) ? (
+              {isVerifiedPaid &&
+              (currentOrder.download_url ||
+                currentOrder.direct_redirect_url ||
+                hasDeliveryLinks) ? (
                 <div className="space-y-3 border-t border-[#1D202C] pt-3">
-                  {hasDownloadFile ? (
+                  {hasDeliveryLinks && (
+                    <UnlockedDeliveryLinks
+                      links={currentDeliveryLinks}
+                      itemName={currentOrder.product_name}
+                      itemId={
+                        currentOrder.item_type === 'mega_bundle'
+                          ? currentOrder.bundle_id
+                          : currentOrder.pack_id
+                      }
+                      itemType={currentOrder.item_type === 'mega_bundle' ? 'mega_bundle' : 'product'}
+                      orderReference={currentOrder.order_reference}
+                      isMegaBundle={currentOrder.item_type === 'mega_bundle'}
+                    />
+                  )}
+
+                  {((hasStorageFile && currentOrder.download_url) ||
+                    (!hasDeliveryLinks && hasDownloadFile)) && (
                     currentOrder.direct_redirect_url ? (
                       <a
                         href={currentOrder.direct_redirect_url}
+                        onClick={() =>
+                          trackAnalyticsEvent(
+                            {
+                              event_type: 'download_click',
+                              item_type:
+                                currentOrder.item_type === 'mega_bundle' ? 'mega_bundle' : 'product',
+                              item_id:
+                                (currentOrder.item_type === 'mega_bundle'
+                                  ? currentOrder.bundle_id
+                                  : currentOrder.pack_id) || undefined,
+                              item_name: currentOrder.product_name,
+                              category:
+                                currentOrder.item_type === 'mega_bundle' ? 'Mega Bundle' : undefined,
+                              metadata: { order_reference: currentOrder.order_reference },
+                            },
+                            { flushNow: true },
+                          )
+                        }
                         className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500"
                       >
                         <ExternalLink className="h-4 w-4" />
@@ -720,13 +788,17 @@ export function SupportPage() {
                             <span>
                               {downloadStage === 'completed'
                                 ? 'Download Files Again'
-                                : 'Download Files Now'}
+                                : hasDeliveryLinks
+                                  ? 'Download Included Archive File'
+                                  : 'Download Files Now'}
                             </span>
                           </>
                         )}
                       </button>
                     )
-                  ) : (
+                  )}
+
+                  {!hasDeliveryLinks && !hasDownloadFile && (
                     <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
                       Payment confirmed! No Google Drive link has been attached to{' '}
                       <strong>{currentOrder.product_name}</strong> yet — click the WhatsApp link

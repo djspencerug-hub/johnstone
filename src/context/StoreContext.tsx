@@ -15,7 +15,9 @@ import {
   normalizeProduct,
   supabase,
 } from '../lib/supabase';
-import type { Product, StoreSettings } from '../types/store';
+import { normalizeMegaBundlePublic } from '../lib/megaBundles';
+import { normalizeSortMode } from '../lib/popularity';
+import type { MegaBundlePublic, Product, StoreSettings } from '../types/store';
 import { runDiagnosticTest } from '../utils/test-connection';
 
 export type AdminAuthStatus = 'unauthenticated' | 'checking' | 'authorized' | 'denied';
@@ -56,6 +58,7 @@ declare global {
 
 interface StoreContextValue {
   products: Product[];
+  megaBundles: MegaBundlePublic[];
   settings: StoreSettings;
   loading: boolean;
   error: string | null;
@@ -79,11 +82,12 @@ const defaultSettings: StoreSettings = {
   preview_link: '',
   preview_enabled: false,
   support_email: DEFAULT_SUPPORT_EMAIL,
+  default_sort_mode: 'most_popular',
 };
 
 // Public storefront must NEVER select private fulfillment columns (drive, download_path, delivery_instructions)
 const PUBLIC_PRODUCT_COLUMNS_EXTENDED =
-  'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, youtube_demo_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
+  'id, name, slug, category, price, usd_price, cover, description, order_link, audio_url, youtube_demo_url, track_count, ordering_enabled, published, sort_order, historical_download_clicks, new_download_clicks, download_clicks_total, copy_link_clicks_total, created_at, updated_at';
 const PUBLIC_PRODUCT_COLUMNS_BASE_WITH_DEMO =
   'id, name, category, price, usd_price, cover, description, order_link, audio_url, youtube_demo_url, published, sort_order, created_at, updated_at';
 const PUBLIC_PRODUCT_COLUMNS_BASE =
@@ -337,6 +341,7 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [products, setProducts] = useState<Product[]>([]);
+  const [megaBundles, setMegaBundles] = useState<MegaBundlePublic[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(defaultSettings);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -487,6 +492,53 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const fetchPublicMegaBundles = useCallback(async (): Promise<MegaBundlePublic[]> => {
+    try {
+      const apiRes = await fetch('/api/mega-bundles', { cache: 'no-store' });
+      if (apiRes.ok) {
+        const body = (await apiRes.json()) as {
+          bundles?: Array<Partial<MegaBundlePublic> & { id: string }>;
+        };
+        if (Array.isArray(body.bundles)) {
+          return body.bundles
+            .map((row) => normalizeMegaBundlePublic(row))
+            .filter((b) => b.is_active && b.show_on_storefront && b.price_ugx > 0 && b.link_count > 0);
+        }
+      }
+    } catch {
+      // Fallback cleanly to non-sensitive public table query below
+    }
+
+    try {
+      const tiers = [
+        'id, name, description, price_ugx, cover_url, link_count, is_active, show_on_storefront, sort_order, historical_download_clicks, new_download_clicks, download_clicks_total, copy_link_clicks_total, created_at, updated_at',
+        'id, name, description, price_ugx, cover_url, link_count, is_active, show_on_storefront, sort_order, created_at, updated_at',
+      ];
+      for (const columns of tiers) {
+        const res = await supabase
+          .from('mega_bundles')
+          .select(columns)
+          .eq('is_active', true)
+          .eq('show_on_storefront', true)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: false });
+
+        if (!res.error && Array.isArray(res.data)) {
+          return (res.data as unknown as Array<Partial<MegaBundlePublic> & { id: string }>)
+            .map((row) => normalizeMegaBundlePublic(row))
+            .filter((b) => b.price_ugx > 0 && b.link_count > 0);
+        }
+        if (res.error && !isMissingColumnError(res.error)) {
+          break;
+        }
+      }
+    } catch {
+      // Ignore gracefully when migration is not applied yet
+    }
+
+    return [];
+  }, []);
+
   const refreshStore = useCallback(
     async (activeSession?: Session | null, options?: { silent?: boolean }) => {
       const fetchSeq = ++fetchSeqRef.current;
@@ -561,6 +613,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         if (!mountedRef.current || fetchSeq !== fetchSeqRef.current) return;
         setProducts(loadedProducts);
 
+        const loadedBundles = await fetchPublicMegaBundles();
+        if (!mountedRef.current || fetchSeq !== fetchSeqRef.current) return;
+        setMegaBundles(loadedBundles);
+
         // Load store_settings without allowing non-critical settings errors to hide products
         try {
           const settingsRes = await supabase.from('store_settings').select('key, value');
@@ -581,6 +637,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 nextSettings.preview_link = row.value;
               } else if (row.key === 'preview_enabled') {
                 nextSettings.preview_enabled = Boolean(row.value);
+              } else if (row.key === 'default_sort_mode' && typeof row.value === 'string') {
+                nextSettings.default_sort_mode = normalizeSortMode(row.value);
               } else if (
                 row.key === 'pack_youtube_demos' &&
                 row.value &&
@@ -636,7 +694,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [verifyAdminToken, fetchPublicCatalog],
+    [verifyAdminToken, fetchPublicCatalog, fetchPublicMegaBundles],
   );
 
   useEffect(() => {
@@ -703,6 +761,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'music_packs' }, () => {
         refreshStore(undefined, { silent: true });
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'mega_bundles' }, () => {
+        refreshStore(undefined, { silent: true });
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'store_settings' }, () => {
         refreshStore(undefined, { silent: true });
       })
@@ -755,6 +816,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     <StoreContext.Provider
       value={{
         products,
+        megaBundles,
         settings,
         loading,
         error,

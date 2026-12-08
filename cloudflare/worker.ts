@@ -5,6 +5,25 @@ import {
   type JjumaGatewayMetadata,
 } from '../src/lib/jjumaCapabilities.ts';
 import { parseYouTubeUrl, sanitizeYouTubeDemoUrl } from '../src/lib/youtube.ts';
+import {
+  normalizeMegaBundleAdmin,
+  normalizeMegaBundlePublic,
+  parseProductDeliveryLinks,
+  validateGoogleDriveUrl,
+  validateMegaBundleInput,
+} from '../src/lib/megaBundles.ts';
+import {
+  aggregateAnalyticsSummary,
+  buildActivityFeedResponse,
+  getAnalyticsRangeWindow,
+  ingestAnalyticsBatch,
+  isMissingAnalyticsSchemaError,
+  normalizeAnalyticsRange,
+  recordServerPaymentConfirmedEvent,
+  validateAndSanitizeAnalyticsBatch,
+} from '../src/lib/analyticsServer.ts';
+import { VALID_SORT_MODES } from '../src/lib/popularity.ts';
+import type { DeliveryLinkItem } from '../src/types/store.ts';
 
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -619,6 +638,85 @@ function sanitizeDeliveryUrl(raw?: string | null): string {
   return sanitizeHttpUrl(withScheme);
 }
 
+function isMissingMegaBundleSchemaError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === 'PGRST205' ||
+    err.code === '42P01' ||
+    /mega_bundles|mega_bundle_links|purchase_entitlements|does not exist|schema cache/i.test(err.message || '')
+  );
+}
+
+function sanitizeOptionalProductDeliveryLinks(raw: unknown): {
+  valid: boolean;
+  links: DeliveryLinkItem[];
+  error?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return { valid: true, links: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { valid: false, links: [], error: 'Delivery links must be a list.' };
+  }
+  const out: DeliveryLinkItem[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = (raw[i] && typeof raw[i] === 'object' ? raw[i] : {}) as Record<string, unknown>;
+    const linkName = String(entry.name ?? entry.link_name ?? '').trim();
+    const rawUrl = String(entry.url ?? entry.drive_url ?? '').trim();
+    if (!linkName && !rawUrl) continue;
+    if (!linkName) {
+      return {
+        valid: false,
+        links: [],
+        error: `Additional delivery link #${i + 1} requires a Link Name.`,
+      };
+    }
+    const urlCheck = validateGoogleDriveUrl(rawUrl);
+    if (!urlCheck.valid) {
+      return {
+        valid: false,
+        links: [],
+        error: `Additional delivery link "${linkName}": ${urlCheck.error}`,
+      };
+    }
+    out.push({
+      id: typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : `pack-link-${i + 1}`,
+      name: linkName,
+      url: urlCheck.normalizedUrl,
+      sort_order: out.length,
+    });
+  }
+  return { valid: true, links: out };
+}
+
+async function upsertPurchaseEntitlement(
+  db: AnySupabaseClient | null,
+  order: Record<string, unknown>,
+): Promise<void> {
+  if (!db || !order?.id) return;
+  try {
+    const isBundle =
+      String(order.item_type || '').trim() === 'mega_bundle' || Boolean(order.bundle_id);
+    const { error } = await db.from('purchase_entitlements').upsert(
+      {
+        order_id: order.id,
+        item_type: isBundle ? 'mega_bundle' : 'product',
+        pack_id: isBundle ? null : order.pack_id || null,
+        bundle_id: isBundle ? order.bundle_id || null : null,
+        customer_email:
+          String(order.customer_email || '').trim().toLowerCase() || 'customer@onespencer.com.de',
+        granted_at: new Date().toISOString(),
+      },
+      { onConflict: 'order_id' },
+    );
+    if (error && !isMissingMegaBundleSchemaError(error)) {
+      console.warn('[entitlement] upsert warning:', error.message);
+    }
+  } catch {
+    // non-fatal if migration not yet executed
+  }
+}
+
 async function resolveDownloadTargetForProduct(
   runtime: ReturnType<typeof createRuntimeClients>,
   product: Record<string, unknown>,
@@ -636,8 +734,15 @@ async function resolveDownloadTargetForProduct(
       return { url: data.signedUrl, isExternalLink: false };
     }
   }
-  const drive = typeof product.drive === 'string' ? sanitizeDeliveryUrl(product.drive) : '';
-  return drive ? { url: drive, isExternalLink: true } : null;
+  const deliveryLinks = parseProductDeliveryLinks(
+    product.delivery_links,
+    typeof product.drive === 'string' ? sanitizeDeliveryUrl(product.drive) : '',
+    typeof product.name === 'string' ? product.name : undefined,
+  );
+  if (deliveryLinks.length > 0) {
+    return { url: deliveryLinks[0].url, isExternalLink: true };
+  }
+  return null;
 }
 
 function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>) {
@@ -1030,6 +1135,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       .then(() => undefined, () => undefined);
 
     if (nextStatus === 'paid') {
+      await upsertPurchaseEntitlement(runtime.adminSupabase, order);
+      await recordServerPaymentConfirmedEvent(runtime.adminSupabase, order);
       await notifyWhatsAppAfterPayment(runtime, {
         ...order,
         status: 'paid',
@@ -1038,6 +1145,28 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
     }
 
     return jsonResponse({ ok: true, status: nextStatus, deliveryStatus });
+  }
+
+  // 1b. First-Party Storefront Telemetry Ingest
+  if (pathname === '/api/analytics/track' && method === 'POST') {
+    const headerCountry =
+      request.headers.get('CF-IPCountry') ||
+      request.headers.get('X-Vercel-IP-Country') ||
+      request.headers.get('X-Country') ||
+      undefined;
+    const payload = await request.json().catch(() => null);
+    const validation = validateAndSanitizeAnalyticsBatch(payload, headerCountry);
+    if (!validation.valid) {
+      return jsonResponse(
+        { ok: false, error: validation.error || 'Invalid analytics payload.' },
+        400,
+      );
+    }
+    if (validation.events.length === 0) {
+      return jsonResponse({ ok: true, accepted: 0, deduped: 0 });
+    }
+    const result = await ingestAnalyticsBatch(runtime.adminSupabase, validation.events);
+    return jsonResponse(result);
   }
 
   // 2. Health check
@@ -1075,6 +1204,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
 
   // 3. Public catalog fallback
   if (pathname === '/api/products' && method === 'GET') {
+    const PUBLIC_EXTENDED_WITH_POPULARITY =
+      'id, name, slug, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, historical_download_clicks, new_download_clicks, download_clicks_total, copy_link_clicks_total, created_at, updated_at';
     const PUBLIC_EXTENDED =
       'id, name, slug, category, price, usd_price, cover, youtube_demo_url, description, order_link, audio_url, track_count, ordering_enabled, published, sort_order, created_at, updated_at';
     const PUBLIC_BASE_WITH_DEMO =
@@ -1093,7 +1224,13 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       );
 
     try {
-      const tiers = [PUBLIC_EXTENDED, PUBLIC_BASE_WITH_DEMO, PUBLIC_BASE, PUBLIC_MINIMAL];
+      const tiers = [
+        PUBLIC_EXTENDED_WITH_POPULARITY,
+        PUBLIC_EXTENDED,
+        PUBLIC_BASE_WITH_DEMO,
+        PUBLIC_BASE,
+        PUBLIC_MINIMAL,
+      ];
       let loadedRows: Record<string, unknown>[] | null = null;
       let lastError: { code?: string; message?: string } | null = null;
 
@@ -1128,12 +1265,92 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
     }
   }
 
-  // 4. Authoritative Server-Side Checkout
+  // 3b. Public Storefront Active Mega Bundles (strictly non-sensitive fields; NEVER returns drive_url)
+  if (pathname === '/api/mega-bundles' && method === 'GET') {
+    try {
+      const db = runtime.adminSupabase || runtime.publicSupabase;
+      const WITH_POPULARITY =
+        'id, name, description, price_ugx, cover_url, link_count, historical_download_clicks, new_download_clicks, download_clicks_total, copy_link_clicks_total, is_active, show_on_storefront, sort_order, created_at, updated_at';
+      const BASE_COLS =
+        'id, name, description, price_ugx, cover_url, link_count, is_active, show_on_storefront, sort_order, created_at, updated_at';
+
+      let rows: Array<Record<string, unknown> & { id: string }> | null = null;
+      let error: { code?: string; message?: string } | null = null;
+
+      for (const cols of [WITH_POPULARITY, BASE_COLS]) {
+        const resQuery = await db
+          .from('mega_bundles')
+          .select(cols)
+          .eq('is_active', true)
+          .eq('show_on_storefront', true)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: false });
+        if (!resQuery.error) {
+          rows = (resQuery.data || []) as unknown as Array<Record<string, unknown> & { id: string }>;
+          error = null;
+          break;
+        }
+        error = resQuery.error;
+        if (
+          !(
+            resQuery.error.code === 'PGRST204' ||
+            resQuery.error.code === '42703' ||
+            /column/i.test(resQuery.error.message || '')
+          )
+        ) {
+          break;
+        }
+      }
+
+      if (error) {
+        if (isMissingMegaBundleSchemaError(error)) {
+          return jsonResponse({ bundles: [], migrationRequired: true });
+        }
+        return jsonResponse({ error: error.message || 'Unable to load mega bundles.', bundles: [] }, 502);
+      }
+
+      const safeRows = (rows || []) as Array<Record<string, unknown> & { id: string }>;
+      const countMap = new Map<string, number>();
+
+      if (runtime.adminSupabase && safeRows.length > 0) {
+        const ids = safeRows.map((r) => String(r.id));
+        const { data: linkRows } = await runtime.adminSupabase
+          .from('mega_bundle_links')
+          .select('bundle_id')
+          .in('bundle_id', ids);
+        if (Array.isArray(linkRows)) {
+          for (const lr of linkRows) {
+            const bid = String((lr as Record<string, unknown>).bundle_id || '');
+            if (bid) countMap.set(bid, (countMap.get(bid) || 0) + 1);
+          }
+        }
+      }
+
+      const bundles = safeRows
+        .map((row) =>
+          normalizeMegaBundlePublic(
+            row as Record<string, unknown> & { id: string },
+            countMap.has(String(row.id)) ? countMap.get(String(row.id)) : undefined,
+          ),
+        )
+        .filter((b) => b.price_ugx > 0 && (b.link_count > 0 || !runtime.adminSupabase));
+
+      return jsonResponse({ bundles });
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Unable to load mega bundles.', bundles: [] },
+        502,
+      );
+    }
+  }
+
+  // 4. Authoritative Server-Side Checkout (supports both individual music_packs and custom mega_bundles)
   if (pathname === '/api/checkout' && method === 'POST') {
     try {
-      const { packId, customerName, customerEmail, customerPhone, paymentMethod, countryCode } =
+      const { packId, bundleId, customerName, customerEmail, customerPhone, paymentMethod, countryCode } =
         (await request.json().catch(() => ({}))) as {
           packId?: string;
+          bundleId?: string;
           customerName?: string;
           customerEmail?: string;
           customerPhone?: string;
@@ -1141,11 +1358,20 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           countryCode?: string;
         };
 
-      if (!packId || !customerName?.trim() || !customerEmail?.trim() || !customerPhone?.trim()) {
+      const cleanBundleId = typeof bundleId === 'string' ? bundleId.trim() : '';
+      const cleanPackId = typeof packId === 'string' ? packId.trim() : '';
+      const isBundleCheckout = Boolean(cleanBundleId);
+
+      if (
+        (!cleanPackId && !cleanBundleId) ||
+        !customerName?.trim() ||
+        !customerEmail?.trim() ||
+        !customerPhone?.trim()
+      ) {
         return jsonResponse(
           {
             success: false,
-            error: 'Product ID, customer name, email, and phone number are required.',
+            error: 'Product or bundle ID, customer name, email, and phone number are required.',
           },
           400,
         );
@@ -1185,72 +1411,138 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         resolvedCapabilitiesCurrency = caps.currency;
       }
 
-      let pack: Record<string, unknown> | null = null;
-      let packError: { message?: string } | null = null;
+      let itemId = '';
+      let itemTitle = '';
+      let price: { currency: 'USD' | 'UGX'; amount: number | null } = { currency: 'UGX', amount: null };
+      let fallbackOrderLink = '';
 
-      if (runtime.adminSupabase) {
-        const adminLookup = await runtime.adminSupabase
-          .from('music_packs')
-          .select('*')
-          .eq('id', packId)
-          .eq('published', true)
-          .single();
-        if (!adminLookup.error && adminLookup.data) {
-          pack = adminLookup.data as Record<string, unknown>;
-        } else {
-          packError = adminLookup.error;
-        }
-      }
+      if (isBundleCheckout) {
+        const db = runtime.adminSupabase || runtime.publicSupabase;
+        const { data: bundle, error: bundleError } = await db
+          .from('mega_bundles')
+          .select('id, name, price_ugx, is_active, show_on_storefront, link_count')
+          .eq('id', cleanBundleId)
+          .eq('is_active', true)
+          .maybeSingle();
 
-      if (!pack) {
-        const publicLookup = await runtime.publicSupabase
-          .from('music_packs')
-          .select('*')
-          .eq('id', packId)
-          .eq('published', true)
-          .single();
-        if (!publicLookup.error && publicLookup.data) {
-          pack = publicLookup.data as Record<string, unknown>;
-          packError = null;
-        } else {
-          packError = publicLookup.error || packError;
-        }
-      }
-
-      if (!pack) {
-        const isConnectivityOrKeyError =
-          packError?.message &&
-          /fetch failed|network|invalid api key|enotfound|etimedout/i.test(packError.message);
-        if (isConnectivityOrKeyError) {
+        if (bundleError) {
+          if (isMissingMegaBundleSchemaError(bundleError)) {
+            return jsonResponse(
+              { success: false, error: 'Mega Bundle tables are not initialized yet in the database.' },
+              503,
+            );
+          }
           return jsonResponse(
-            {
-              success: false,
-              error: 'Store database connection error. Please try again in a moment.',
-            },
+            { success: false, error: 'Store database connection error. Please try again in a moment.' },
             502,
           );
         }
-        return jsonResponse(
-          { success: false, error: 'This product is unavailable or could not be found.' },
-          404,
-        );
-      }
 
-      if (pack.ordering_enabled === false) {
-        return jsonResponse(
-          { success: false, error: 'Ordering is currently disabled for this product.' },
-          403,
-        );
-      }
+        if (!bundle) {
+          return jsonResponse(
+            { success: false, error: 'This Mega Bundle is unavailable or has been deactivated.' },
+            404,
+          );
+        }
 
-      const price = parsePriceServer(
-        typeof pack.price === 'string' ? pack.price : null,
-        typeof pack.usd_price === 'string' ? pack.usd_price : null,
-      );
-      if (!price.amount) {
-        return jsonResponse(
-          { success: false, error: 'This product does not have a valid checkout price configured.' },
-          400,
+        if (runtime.adminSupabase) {
+          const { count } = await runtime.adminSupabase
+            .from('mega_bundle_links')
+            .select('id', { count: 'exact', head: true })
+            .eq('bundle_id', cleanBundleId);
+          if (!count || count < 1) {
+            return jsonResponse(
+              { success: false, error: 'This Mega Bundle has no download links attached yet.' },
+              400,
+            );
+          }
+        }
+
+        const ugxAmount = Math.round(Number((bundle as Record<string, unknown>).price_ugx || 0));
+        if (!Number.isFinite(ugxAmount) || ugxAmount <= 0) {
+          return jsonResponse(
+            { success: false, error: 'This Mega Bundle does not have a valid UGX price configured.' },
+            400,
+          );
+        }
+
+        itemId = String(bundle.id);
+        itemTitle = String((bundle as Record<string, unknown>).name || 'Custom Mega Bundle').trim();
+        price = { currency: 'UGX', amount: ugxAmount };
+      } else {
+        let pack: Record<string, unknown> | null = null;
+        let packError: { message?: string } | null = null;
+
+        if (runtime.adminSupabase) {
+          const adminLookup = await runtime.adminSupabase
+            .from('music_packs')
+            .select('*')
+            .eq('id', cleanPackId)
+            .eq('published', true)
+            .single();
+          if (!adminLookup.error && adminLookup.data) {
+            pack = adminLookup.data as Record<string, unknown>;
+          } else {
+            packError = adminLookup.error;
+          }
+        }
+
+        if (!pack) {
+          const publicLookup = await runtime.publicSupabase
+            .from('music_packs')
+            .select('*')
+            .eq('id', cleanPackId)
+            .eq('published', true)
+            .single();
+          if (!publicLookup.error && publicLookup.data) {
+            pack = publicLookup.data as Record<string, unknown>;
+            packError = null;
+          } else {
+            packError = publicLookup.error || packError;
+          }
+        }
+
+        if (!pack) {
+          const isConnectivityOrKeyError =
+            packError?.message &&
+            /fetch failed|network|invalid api key|enotfound|etimedout/i.test(packError.message);
+          if (isConnectivityOrKeyError) {
+            return jsonResponse(
+              {
+                success: false,
+                error: 'Store database connection error. Please try again in a moment.',
+              },
+              502,
+            );
+          }
+          return jsonResponse(
+            { success: false, error: 'This product is unavailable or could not be found.' },
+            404,
+          );
+        }
+
+        if (pack.ordering_enabled === false) {
+          return jsonResponse(
+            { success: false, error: 'Ordering is currently disabled for this product.' },
+            403,
+          );
+        }
+
+        price = parsePriceServer(
+          typeof pack.price === 'string' ? pack.price : null,
+          typeof pack.usd_price === 'string' ? pack.usd_price : null,
+        );
+        if (!price.amount) {
+          return jsonResponse(
+            { success: false, error: 'This product does not have a valid checkout price configured.' },
+            400,
+          );
+        }
+
+        itemId = String(pack.id);
+        itemTitle = String(pack.name || 'Digital Pack').trim();
+        fallbackOrderLink = sanitizeHttpUrl(
+          typeof pack.order_link === 'string' ? pack.order_link : '',
         );
       }
 
@@ -1259,11 +1551,11 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       const requestOrigin = (env.APP_URL || url.origin).replace(/\/+$/, '');
 
       const insertTrackedOrder = async (): Promise<string> => {
-        if (!runtime.adminSupabase) return generatedRef;
+        if (!runtime.adminSupabase || isBundleCheckout) return generatedRef;
         const fullInsert = {
           order_reference: generatedRef,
-          pack_id: pack!.id,
-          product_name: pack!.name,
+          pack_id: itemId,
+          product_name: itemTitle,
           customer_name: customerName.trim(),
           customer_email: normalizedEmail,
           customer_phone: customerPhone.trim(),
@@ -1288,8 +1580,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             /order_reference|delivery_status|column/i.test(firstTry.error.message))
         ) {
           const coreInsert = {
-            pack_id: pack!.id,
-            product_name: pack!.name,
+            pack_id: itemId,
+            product_name: itemTitle,
             customer_name: customerName.trim(),
             customer_email: normalizedEmail,
             customer_phone: customerPhone.trim(),
@@ -1319,7 +1611,9 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             Authorization: `Bearer ${runtime.supabaseAnonKey}`,
           },
           body: JSON.stringify({
-            pack_id: pack.id,
+            ...(isBundleCheckout
+              ? { bundle_id: itemId, item_type: 'mega_bundle' }
+              : { pack_id: itemId, item_type: 'product' }),
             customer_name: customerName.trim(),
             customer_email: normalizedEmail,
             customer_phone: customerPhone.trim(),
@@ -1345,20 +1639,19 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             mode: 'jjuma_session',
             payment_url: fnBody.payment_url,
             order_reference: fnBody.order_reference || fnBody.order_id || generatedRef,
+            item_type: isBundleCheckout ? 'mega_bundle' : 'product',
             status: 'pending',
           });
         }
 
-        const fallbackLink = sanitizeHttpUrl(
-          typeof pack.order_link === 'string' ? pack.order_link : '',
-        );
-        if (fallbackLink && runtime.adminSupabase) {
+        if (!isBundleCheckout && fallbackOrderLink && runtime.adminSupabase) {
           const createdRef = await insertTrackedOrder();
           return jsonResponse({
             success: true,
             mode: 'payment_link',
-            payment_url: fallbackLink,
+            payment_url: fallbackOrderLink,
             order_reference: createdRef,
+            item_type: 'product',
             status: 'pending',
           });
         }
@@ -1378,16 +1671,14 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
           502,
         );
       } catch {
-        const directLink = sanitizeHttpUrl(
-          typeof pack.order_link === 'string' ? pack.order_link : '',
-        );
-        if (directLink && runtime.adminSupabase) {
+        if (!isBundleCheckout && fallbackOrderLink && runtime.adminSupabase) {
           const createdRef = await insertTrackedOrder();
           return jsonResponse({
             success: true,
             mode: 'payment_link',
-            payment_url: directLink,
+            payment_url: fallbackOrderLink,
             order_reference: createdRef,
+            item_type: 'product',
             status: 'pending',
           });
         }
@@ -1600,18 +1891,63 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       }
 
       const resolvedRef = String(order.order_reference || order.jjuma_transaction_id || order.id);
+      const isBundleOrder =
+        String(order.item_type || '').trim() === 'mega_bundle' || Boolean(order.bundle_id);
 
       let productName =
         typeof order.product_name === 'string' && order.product_name.trim()
           ? order.product_name.trim()
-          : '';
+          : typeof order.pack_name === 'string' && order.pack_name.trim()
+            ? order.pack_name.trim()
+            : '';
       let authorizedDownloadEndpoint: string | null = null;
       let deliveryInstructions: string | null = null;
       let hasDownloadFile = false;
+      let hasStorageFile = false;
       let isExternalRedirect = false;
       let directRedirectUrl: string | null = null;
+      let deliveryLinks: DeliveryLinkItem[] = [];
 
-      if (order.pack_id && (isPaid || !productName)) {
+      if (isBundleOrder && order.bundle_id && (isPaid || !productName)) {
+        const { data: bundleRow } = await runtime.adminSupabase
+          .from('mega_bundles')
+          .select('id, name, description')
+          .eq('id', order.bundle_id)
+          .maybeSingle();
+
+        if (bundleRow && !productName && typeof bundleRow.name === 'string' && bundleRow.name.trim()) {
+          productName = bundleRow.name.trim();
+        }
+
+        if (isPaid) {
+          const { data: linkRows } = await runtime.adminSupabase
+            .from('mega_bundle_links')
+            .select('id, link_name, drive_url, sort_order')
+            .eq('bundle_id', order.bundle_id)
+            .order('sort_order', { ascending: true })
+            .order('created_at', { ascending: true });
+
+          deliveryLinks = (linkRows || [])
+            .map((row, idx): DeliveryLinkItem | null => {
+              const rec = row as Record<string, unknown>;
+              const url = sanitizeDeliveryUrl(typeof rec.drive_url === 'string' ? rec.drive_url : '');
+              const name = String(rec.link_name || '').trim() || `Google Drive Folder ${idx + 1}`;
+              return url
+                ? {
+                    id: String(rec.id || `bundle-link-${idx + 1}`),
+                    name,
+                    url,
+                    sort_order: Number.isFinite(Number(rec.sort_order)) ? Number(rec.sort_order) : idx,
+                  }
+                : null;
+            })
+            .filter((item): item is DeliveryLinkItem => item !== null);
+
+          hasDownloadFile = deliveryLinks.length > 0;
+          isExternalRedirect = false;
+          directRedirectUrl = null;
+        }
+      } else if (order.pack_id && (isPaid || !productName)) {
         const { data: product } = await runtime.adminSupabase
           .from('music_packs')
           .select('*')
@@ -1626,36 +1962,52 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
             if (typeof pRec.delivery_instructions === 'string') {
               deliveryInstructions = pRec.delivery_instructions;
             }
-            const hasStorageFile = Boolean(
+            hasStorageFile = Boolean(
               typeof pRec.download_path === 'string' && pRec.download_path.trim(),
             );
-            const driveUrl =
+            const fallbackDriveUrl =
               typeof pRec.drive === 'string' ? sanitizeDeliveryUrl(pRec.drive) : '';
-            hasDownloadFile = hasStorageFile || Boolean(driveUrl);
-            isExternalRedirect = !hasStorageFile && Boolean(driveUrl);
-            directRedirectUrl = isExternalRedirect ? driveUrl : null;
+            deliveryLinks = parseProductDeliveryLinks(
+              pRec.delivery_links,
+              fallbackDriveUrl,
+              productName ? `${productName} — Google Drive` : 'Primary Google Drive Link',
+            );
+            hasDownloadFile = hasStorageFile || deliveryLinks.length > 0;
+            isExternalRedirect = false;
+            directRedirectUrl = null;
           }
         }
       }
 
       if (isPaid) {
-        const dlToken = await signDownloadToken(runtime.downloadTokenSecret, resolvedRef, email, 900);
-        authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
-        await notifyWhatsAppAfterPayment(runtime, order, productName || undefined);
+        await upsertPurchaseEntitlement(runtime.adminSupabase, order);
+        await recordServerPaymentConfirmedEvent(runtime.adminSupabase, order);
+        if (hasStorageFile || (!isBundleOrder && deliveryLinks.length > 0)) {
+          const dlToken = await signDownloadToken(runtime.downloadTokenSecret, resolvedRef, email, 900);
+          authorizedDownloadEndpoint = `/api/downloads/${encodeURIComponent(resolvedRef)}?token=${encodeURIComponent(dlToken)}`;
+        }
+        const orderForNotify =
+          order.product_name || !productName ? order : { ...order, product_name: productName };
+        await notifyWhatsAppAfterPayment(runtime, orderForNotify, productName || undefined);
       }
 
       return jsonResponse({
         found: true,
         order: {
           order_reference: resolvedRef,
-          product_name: productName || 'Digital Purchase',
+          item_type: isBundleOrder ? 'mega_bundle' : 'product',
+          pack_id: !isBundleOrder && order.pack_id ? String(order.pack_id) : null,
+          bundle_id: isBundleOrder && order.bundle_id ? String(order.bundle_id) : null,
+          product_name: productName || (isBundleOrder ? 'Custom Mega Bundle' : 'Digital Purchase'),
           amount: order.amount || 0,
           currency: order.currency || 'UGX',
           status: isPaid ? 'paid' : String(order.status || 'pending').toLowerCase(),
           download_locked: !isPaid,
-          has_download_file: hasDownloadFile,
+          has_download_file: isPaid ? hasDownloadFile : false,
+          has_storage_file: isPaid ? hasStorageFile : false,
           is_external_redirect: isPaid ? isExternalRedirect : false,
           direct_redirect_url: isPaid ? directRedirectUrl : null,
+          delivery_links: isPaid ? deliveryLinks : [],
           delivery_status: isPaid
             ? String(order.delivery_status || 'unlocked_on_site')
             : String(order.delivery_status || 'pending'),
@@ -1755,6 +2107,52 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         { error: `Download locked. Current order status is "${order.status}".` },
         403,
       );
+    }
+
+    const isBundleOrder =
+      String(order.item_type || '').trim() === 'mega_bundle' || Boolean(order.bundle_id);
+
+    if (isBundleOrder && order.bundle_id) {
+      const { data: linkRows } = await runtime.adminSupabase
+        .from('mega_bundle_links')
+        .select('id, link_name, drive_url, sort_order')
+        .eq('bundle_id', order.bundle_id)
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      const links = (linkRows || [])
+        .map((row, idx) => {
+          const rec = row as Record<string, unknown>;
+          const urlVal = sanitizeDeliveryUrl(typeof rec.drive_url === 'string' ? rec.drive_url : '');
+          return urlVal
+            ? {
+                id: String(rec.id || `bundle-link-${idx + 1}`),
+                name: String(rec.link_name || '').trim() || `Google Drive Folder ${idx + 1}`,
+                url: urlVal,
+              }
+            : null;
+        })
+        .filter((x): x is { id: string; name: string; url: string } => Boolean(x));
+
+      if (links.length === 0) {
+        return jsonResponse({ error: 'No delivery links attached to this Mega Bundle yet.' }, 404);
+      }
+
+      const requestedLinkId = String(url.searchParams.get('linkId') || '').trim();
+      const chosen = requestedLinkId
+        ? links.find((l) => l.id === requestedLinkId) || links[0]
+        : links[0];
+
+      if (url.searchParams.get('format') === 'json') {
+        return jsonResponse({
+          downloadUrl: chosen.url,
+          isExternalLink: true,
+          deliveryLinks: links,
+          expiresInSeconds: 900,
+        });
+      }
+
+      return Response.redirect(chosen.url, 302);
     }
 
     if (!order.pack_id) {
@@ -1932,6 +2330,266 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       });
     }
 
+    if (pathname === '/api/admin/mega-bundles' && method === 'GET') {
+      const { data: bundleRows, error: bundleErr } = await db
+        .from('mega_bundles')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: false });
+
+      if (bundleErr) {
+        if (isMissingMegaBundleSchemaError(bundleErr)) {
+          return jsonResponse({
+            bundles: [],
+            migrationRequired: true,
+            migrationFile: 'supabase/migrations/20261208_mega_bundles.sql',
+          });
+        }
+        return jsonResponse({ error: bundleErr.message }, 400);
+      }
+
+      const rawBundles = (bundleRows || []) as Array<Record<string, unknown> & { id: string }>;
+      if (rawBundles.length === 0) {
+        return jsonResponse({ bundles: [] });
+      }
+
+      const { data: linkRows, error: linkErr } = await db
+        .from('mega_bundle_links')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      if (linkErr && !isMissingMegaBundleSchemaError(linkErr)) {
+        return jsonResponse({ error: linkErr.message }, 400);
+      }
+
+      const linksByBundle = new Map<string, Array<Record<string, unknown>>>();
+      for (const row of (linkRows || []) as Array<Record<string, unknown>>) {
+        const bid = String(row.bundle_id || '');
+        if (!bid) continue;
+        if (!linksByBundle.has(bid)) linksByBundle.set(bid, []);
+        linksByBundle.get(bid)!.push(row);
+      }
+
+      return jsonResponse({
+        bundles: rawBundles.map((b) =>
+          normalizeMegaBundleAdmin(b, linksByBundle.get(String(b.id)) || []),
+        ),
+      });
+    }
+
+    if (pathname === '/api/admin/mega-bundles' && method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const validation = validateMegaBundleInput(body);
+      if (!validation.valid || !validation.sanitized) {
+        return jsonResponse(
+          {
+            error: validation.errors[0] || 'Invalid Mega Bundle details.',
+            errors: validation.errors,
+          },
+          400,
+        );
+      }
+
+      const data = validation.sanitized;
+      const { data: createdBundle, error: bundleErr } = await db
+        .from('mega_bundles')
+        .insert({
+          name: data.name,
+          description: data.description,
+          price_ugx: data.price_ugx,
+          cover_url: data.cover_url,
+          link_count: data.links.length,
+          is_active: data.is_active,
+          show_on_storefront: data.show_on_storefront,
+          sort_order: data.sort_order,
+          updated_at: new Date().toISOString(),
+        })
+        .select('*')
+        .single();
+
+      if (bundleErr || !createdBundle) {
+        if (isMissingMegaBundleSchemaError(bundleErr)) {
+          return jsonResponse(
+            {
+              error:
+                'Run supabase/migrations/20261208_mega_bundles.sql in Supabase SQL Editor before creating Mega Bundles.',
+              migrationRequired: true,
+            },
+            503,
+          );
+        }
+        return jsonResponse({ error: bundleErr?.message || 'Unable to create Mega Bundle.' }, 400);
+      }
+
+      const bundleId = String((createdBundle as Record<string, unknown>).id);
+      const { data: insertedLinks, error: linksErr } = await db
+        .from('mega_bundle_links')
+        .insert(
+          data.links.map((link, idx) => ({
+            bundle_id: bundleId,
+            link_name: link.link_name,
+            drive_url: link.drive_url,
+            sort_order: idx,
+          })),
+        )
+        .select('*')
+        .order('sort_order', { ascending: true });
+
+      if (linksErr) {
+        await db.from('mega_bundles').delete().eq('id', bundleId);
+        return jsonResponse({ error: linksErr.message || 'Unable to save Mega Bundle links.' }, 400);
+      }
+
+      return jsonResponse(
+        {
+          bundle: normalizeMegaBundleAdmin(
+            createdBundle as Record<string, unknown> & { id: string },
+            (insertedLinks || []) as Array<Record<string, unknown>>,
+          ),
+        },
+        201,
+      );
+    }
+
+    if (pathname.startsWith('/api/admin/mega-bundles/') && method === 'PATCH') {
+      const id = decodeURIComponent(pathname.slice('/api/admin/mega-bundles/'.length)).trim();
+      if (!id) {
+        return jsonResponse({ error: 'Mega Bundle ID is required.' }, 400);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+
+      const isToggleOnlyPatch =
+        !('name' in body) &&
+        !('price_ugx' in body) &&
+        !('links' in body) &&
+        ('is_active' in body || 'show_on_storefront' in body || 'sort_order' in body);
+
+      if (isToggleOnlyPatch) {
+        const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if ('is_active' in body) updates.is_active = Boolean(body.is_active);
+        if ('show_on_storefront' in body) updates.show_on_storefront = Boolean(body.show_on_storefront);
+        if ('sort_order' in body) updates.sort_order = Math.round(Number(body.sort_order || 0));
+
+        const { data: updatedRow, error: updErr } = await db
+          .from('mega_bundles')
+          .update(updates)
+          .eq('id', id)
+          .select('*')
+          .single();
+
+        if (updErr || !updatedRow) {
+          if (isMissingMegaBundleSchemaError(updErr)) {
+            return jsonResponse(
+              {
+                error: 'Run supabase/migrations/20261208_mega_bundles.sql first.',
+                migrationRequired: true,
+              },
+              503,
+            );
+          }
+          return jsonResponse({ error: updErr?.message || 'Unable to update Mega Bundle.' }, 400);
+        }
+
+        const { data: linkRows } = await db
+          .from('mega_bundle_links')
+          .select('*')
+          .eq('bundle_id', id)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: true });
+
+        return jsonResponse({
+          bundle: normalizeMegaBundleAdmin(
+            updatedRow as Record<string, unknown> & { id: string },
+            (linkRows || []) as Array<Record<string, unknown>>,
+          ),
+        });
+      }
+
+      const validation = validateMegaBundleInput(body);
+      if (!validation.valid || !validation.sanitized) {
+        return jsonResponse(
+          {
+            error: validation.errors[0] || 'Invalid Mega Bundle details.',
+            errors: validation.errors,
+          },
+          400,
+        );
+      }
+
+      const data = validation.sanitized;
+      const { data: updatedBundle, error: bundleErr } = await db
+        .from('mega_bundles')
+        .update({
+          name: data.name,
+          description: data.description,
+          price_ugx: data.price_ugx,
+          cover_url: data.cover_url,
+          link_count: data.links.length,
+          is_active: data.is_active,
+          show_on_storefront: data.show_on_storefront,
+          sort_order: data.sort_order,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (bundleErr || !updatedBundle) {
+        return jsonResponse({ error: bundleErr?.message || 'Unable to update Mega Bundle.' }, 400);
+      }
+
+      const { error: delErr } = await db.from('mega_bundle_links').delete().eq('bundle_id', id);
+      if (delErr) {
+        return jsonResponse({ error: delErr.message || 'Unable to update bundle links.' }, 400);
+      }
+
+      const { data: insertedLinks, error: insErr } = await db
+        .from('mega_bundle_links')
+        .insert(
+          data.links.map((link, idx) => ({
+            bundle_id: id,
+            link_name: link.link_name,
+            drive_url: link.drive_url,
+            sort_order: idx,
+          })),
+        )
+        .select('*')
+        .order('sort_order', { ascending: true });
+
+      if (insErr) {
+        return jsonResponse({ error: insErr.message || 'Unable to save reordered links.' }, 400);
+      }
+
+      return jsonResponse({
+        bundle: normalizeMegaBundleAdmin(
+          updatedBundle as Record<string, unknown> & { id: string },
+          (insertedLinks || []) as Array<Record<string, unknown>>,
+        ),
+      });
+    }
+
+    if (pathname.startsWith('/api/admin/mega-bundles/') && method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/admin/mega-bundles/'.length)).trim();
+      if (!id) {
+        return jsonResponse({ error: 'Mega Bundle ID is required.' }, 400);
+      }
+      const { error } = await db.from('mega_bundles').delete().eq('id', id);
+      if (error) {
+        if (isMissingMegaBundleSchemaError(error)) {
+          return jsonResponse(
+            {
+              error: 'Run supabase/migrations/20261208_mega_bundles.sql first.',
+              migrationRequired: true,
+            },
+            503,
+          );
+        }
+        return jsonResponse({ error: error.message }, 400);
+      }
+      return jsonResponse({ ok: true, id });
+    }
+
     if (pathname === '/api/admin/products' && method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const name = String(body.name || '').trim();
@@ -1948,6 +2606,11 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         );
       }
       const cleanDemoUrl = parsedDemo.canonicalUrl || '';
+
+      const deliveryLinksCheck = sanitizeOptionalProductDeliveryLinks(body.delivery_links);
+      if (!deliveryLinksCheck.valid) {
+        return jsonResponse({ error: deliveryLinksCheck.error || 'Invalid delivery links.' }, 400);
+      }
 
       const corePayload = {
         name,
@@ -1966,6 +2629,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       const extendedPayload = {
         ...corePayload,
         youtube_demo_url: cleanDemoUrl,
+        delivery_links: deliveryLinksCheck.links,
         slug: String(body.slug || ''),
         track_count: typeof body.track_count === 'number' ? body.track_count : null,
         ordering_enabled: body.ordering_enabled !== false,
@@ -1995,7 +2659,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
 
         if (!result.error) {
           warning =
-            'Saved core fields. Run the SQL migration to enable Track Count, Private File Path, and Ordering Toggle.';
+            'Saved core fields. Run the SQL migration to enable Multi-Link Delivery, Track Count, Private File Path, and Ordering Toggle.';
         }
       }
 
@@ -2047,6 +2711,16 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         cleanDemoUrl = parsedDemo.canonicalUrl || '';
       }
 
+      const hasDeliveryLinks = 'delivery_links' in body;
+      let sanitizedDeliveryLinks: DeliveryLinkItem[] = [];
+      if (hasDeliveryLinks) {
+        const deliveryLinksCheck = sanitizeOptionalProductDeliveryLinks(body.delivery_links);
+        if (!deliveryLinksCheck.valid) {
+          return jsonResponse({ error: deliveryLinksCheck.error || 'Invalid delivery links.' }, 400);
+        }
+        sanitizedDeliveryLinks = deliveryLinksCheck.links;
+      }
+
       const coreUpdates: Record<string, unknown> = {};
       if ('name' in body) coreUpdates.name = String(body.name || '').trim();
       if ('category' in body) coreUpdates.category = String(body.category || 'Other');
@@ -2062,6 +2736,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
 
       const extendedUpdates: Record<string, unknown> = { ...coreUpdates };
       if (hasDemoField) extendedUpdates.youtube_demo_url = cleanDemoUrl;
+      if (hasDeliveryLinks) extendedUpdates.delivery_links = sanitizedDeliveryLinks;
       if ('slug' in body) extendedUpdates.slug = String(body.slug || '');
       if ('track_count' in body)
         extendedUpdates.track_count = typeof body.track_count === 'number' ? body.track_count : null;
@@ -2204,10 +2879,19 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         'preview_link',
         'preview_enabled',
         'private_notes',
+        'default_sort_mode',
       ]);
       for (const entry of entries) {
         if (!allowedKeys.has(entry.key)) {
           return jsonResponse({ error: `Disallowed setting key: ${entry.key}` }, 400);
+        }
+        if (entry.key === 'default_sort_mode') {
+          if (
+            typeof entry.value !== 'string' ||
+            !VALID_SORT_MODES.includes(entry.value as (typeof VALID_SORT_MODES)[number])
+          ) {
+            return jsonResponse({ error: `Invalid default_sort_mode: ${String(entry.value)}` }, 400);
+          }
         }
         const { error } = await db
           .from('store_settings')
@@ -2220,6 +2904,147 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         }
       }
       return jsonResponse({ ok: true });
+    }
+
+    if (pathname === '/api/admin/analytics/summary' && method === 'GET') {
+      const range = normalizeAnalyticsRange(url.searchParams.get('range'));
+      const itemId = String(url.searchParams.get('itemId') || '').trim();
+      const category = String(url.searchParams.get('category') || '').trim();
+      const eventType = String(url.searchParams.get('eventType') || '').trim();
+      const window = getAnalyticsRangeWindow(range);
+
+      let eventsQuery = db
+        .from('analytics_events')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(5000);
+      if (window.startIso) {
+        eventsQuery = eventsQuery.gte('created_at', window.startIso);
+      }
+
+      let sessionsQuery = db
+        .from('analytics_sessions')
+        .select('*')
+        .order('last_seen_at', { ascending: false })
+        .limit(5000);
+      if (window.startIso) {
+        sessionsQuery = sessionsQuery.gte('last_seen_at', window.startIso);
+      }
+
+      const prevEventsPromise =
+        window.prevStartIso && window.prevEndIso
+          ? db
+              .from('analytics_events')
+              .select('*')
+              .gte('created_at', window.prevStartIso)
+              .lt('created_at', window.prevEndIso)
+              .order('created_at', { ascending: false })
+              .limit(5000)
+          : Promise.resolve({ data: [] as Array<Record<string, unknown>>, error: null });
+
+      const [eventsRes, prevEventsRes, sessionsRes, ordersRes, productsRes, bundlesRes, linksRes] =
+        await Promise.all([
+          eventsQuery,
+          prevEventsPromise,
+          sessionsQuery,
+          db.from('payment_orders').select('*').order('created_at', { ascending: false }).limit(2000),
+          db.from('music_packs').select('*').order('sort_order', { ascending: true }),
+          db.from('mega_bundles').select('*').order('sort_order', { ascending: true }),
+          db.from('mega_bundle_links').select('*').order('sort_order', { ascending: true }),
+        ]);
+
+      const migrationRequired =
+        isMissingAnalyticsSchemaError(eventsRes.error) ||
+        isMissingAnalyticsSchemaError(sessionsRes.error);
+
+      const summary = aggregateAnalyticsSummary({
+        range,
+        itemId: itemId || null,
+        category: category || null,
+        eventType: eventType || null,
+        events: eventsRes.error ? [] : ((eventsRes.data || []) as Array<Record<string, unknown>>),
+        prevEvents: prevEventsRes.error
+          ? []
+          : ((prevEventsRes.data || []) as Array<Record<string, unknown>>),
+        sessions: sessionsRes.error
+          ? []
+          : ((sessionsRes.data || []) as Array<Record<string, unknown>>),
+        orders: ordersRes.error ? [] : ((ordersRes.data || []) as Array<Record<string, unknown>>),
+        products: productsRes.error
+          ? []
+          : ((productsRes.data || []) as Array<Record<string, unknown>>),
+        bundles: bundlesRes.error ? [] : ((bundlesRes.data || []) as Array<Record<string, unknown>>),
+        bundleLinks: linksRes.error ? [] : ((linksRes.data || []) as Array<Record<string, unknown>>),
+        migrationRequired,
+      });
+
+      return jsonResponse(summary, 200, { 'X-Robots-Tag': 'noindex, nofollow' });
+    }
+
+    if (pathname === '/api/admin/analytics/activity' && method === 'GET') {
+      const range = normalizeAnalyticsRange(url.searchParams.get('range'));
+      const pageRaw = Number(url.searchParams.get('page') || 1);
+      const pageSizeRaw = Number(url.searchParams.get('pageSize') || 25);
+      const page = Number.isFinite(pageRaw) ? Math.max(1, Math.floor(pageRaw)) : 1;
+      const pageSize = Number.isFinite(pageSizeRaw)
+        ? Math.min(50, Math.max(1, Math.floor(pageSizeRaw)))
+        : 25;
+      const from = (page - 1) * pageSize;
+      const to = from + pageSize - 1;
+      const itemId = String(url.searchParams.get('itemId') || '').trim();
+      const category = String(url.searchParams.get('category') || '').trim();
+      const eventType = String(url.searchParams.get('eventType') || '').trim();
+      const window = getAnalyticsRangeWindow(range);
+
+      let query = db
+        .from('analytics_events')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+
+      if (window.startIso) {
+        query = query.gte('created_at', window.startIso);
+      }
+      if (eventType) {
+        query = query.eq('event_type', eventType);
+      }
+      if (itemId) {
+        const cleanId = itemId.includes(':') ? itemId.split(':').slice(1).join(':') : itemId;
+        query = query.eq('item_id', cleanId);
+      }
+      if (category) {
+        query = query.eq('category', category);
+      }
+
+      const { data, count, error } = await query;
+      if (error) {
+        if (isMissingAnalyticsSchemaError(error)) {
+          return jsonResponse(
+            buildActivityFeedResponse({
+              events: [],
+              total: 0,
+              page,
+              pageSize,
+              migrationRequired: true,
+            }),
+            200,
+            { 'X-Robots-Tag': 'noindex, nofollow' },
+          );
+        }
+        return jsonResponse({ error: error.message }, 400, { 'X-Robots-Tag': 'noindex, nofollow' });
+      }
+
+      return jsonResponse(
+        buildActivityFeedResponse({
+          events: (data || []) as Array<Record<string, unknown>>,
+          total: typeof count === 'number' ? count : (data || []).length,
+          page,
+          pageSize,
+          migrationRequired: false,
+        }),
+        200,
+        { 'X-Robots-Tag': 'noindex, nofollow' },
+      );
     }
 
     if (pathname === '/api/admin/system-status' && method === 'GET') {
@@ -2276,7 +3101,18 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       }
 
       let downloadUrl: string | null = null;
-      if (order.pack_id) {
+      if (order.bundle_id || String(order.item_type || '').trim() === 'mega_bundle') {
+        const { data: linkRows } = await runtime.adminSupabase
+          .from('mega_bundle_links')
+          .select('drive_url')
+          .eq('bundle_id', order.bundle_id)
+          .order('sort_order', { ascending: true })
+          .limit(1);
+        const firstUrl = linkRows?.[0]
+          ? sanitizeDeliveryUrl(String((linkRows[0] as Record<string, unknown>).drive_url || ''))
+          : '';
+        downloadUrl = firstUrl || null;
+      } else if (order.pack_id) {
         const { data: pack } = await runtime.adminSupabase
           .from('music_packs')
           .select('*')
@@ -2295,6 +3131,8 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
         );
       }
 
+      await upsertPurchaseEntitlement(runtime.adminSupabase, order);
+
       await runtime.adminSupabase
         .from('payment_orders')
         .update({
@@ -2306,7 +3144,7 @@ async function handleApi(request: Request, env: WorkerEnv): Promise<Response> {
       return jsonResponse({
         success: true,
         downloadUrl,
-        message: 'Generated a fresh 15-minute signed download link for this verified paid order.',
+        message: 'Verified purchase entitlement and refreshed download link for this paid order.',
       });
     }
 

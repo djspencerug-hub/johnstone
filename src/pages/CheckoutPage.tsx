@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  Layers,
   Loader2,
   Lock,
   MessageCircle,
@@ -18,14 +19,18 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackAnalyticsEvent } from '../lib/analytics';
 import { useUserRegion, type RegionDetectionSource } from '../hooks/useUserRegion';
 import { PaymentMethodLogo } from '../components/PaymentMethodLogos';
+import { UnlockedDeliveryLinks } from '../components/UnlockedDeliveryLinks';
 import {
+  buildPaymentCapabilities,
   filterMethodsForRegion,
   getCountryDisplayName,
   type PaymentCapabilitiesResponse,
   type PaymentMethodId,
 } from '../lib/jjumaCapabilities';
+import { formatUgx } from '../lib/megaBundles';
 import {
   clearPendingOrder,
   loadPendingOrder,
@@ -40,10 +45,17 @@ import {
   parsePriceInfo,
   sanitizeHttpUrl,
 } from '../lib/supabase';
-import type { CheckoutResult, Product, SectionSlug } from '../types/store';
+import type {
+  CheckoutResult,
+  DeliveryLinkItem,
+  MegaBundlePublic,
+  Product,
+  SectionSlug,
+} from '../types/store';
 
 interface CheckoutPageProps {
   initialProduct: Product | null;
+  initialBundle?: MegaBundlePublic | null;
   onNavigate: (route: SectionSlug, query?: string) => void;
 }
 
@@ -60,6 +72,10 @@ interface OrderLookupStatus {
   status: OrderPaymentState;
   downloadLocked: boolean;
   hasDownloadFile: boolean;
+  hasStorageFile: boolean;
+  itemType: 'product' | 'mega_bundle';
+  productName?: string;
+  deliveryLinks: DeliveryLinkItem[];
   isExternalRedirect: boolean;
   directRedirectUrl: string | null;
   downloadUrl: string | null;
@@ -100,6 +116,12 @@ function getPackIdFromSearch(): string {
   return (params.get('pack') || params.get('id') || '').trim();
 }
 
+function getBundleIdFromSearch(): string {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('bundle') || '').trim();
+}
+
 function formatRegionSourceLabel(source: RegionDetectionSource): string {
   switch (source) {
     case 'ip':
@@ -113,17 +135,46 @@ function formatRegionSourceLabel(source: RegionDetectionSource): string {
   }
 }
 
-export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) {
-  const { products, settings, loading: catalogLoading } = useStore();
+export function CheckoutPage({
+  initialProduct,
+  initialBundle = null,
+  onNavigate,
+}: CheckoutPageProps) {
+  const { products, megaBundles, settings, loading: catalogLoading } = useStore();
   const [packIdFromUrl, setPackIdFromUrl] = useState<string>(getPackIdFromSearch);
+  const [bundleIdFromUrl, setBundleIdFromUrl] = useState<string>(getBundleIdFromSearch);
 
   useEffect(() => {
-    const onPop = () => setPackIdFromUrl(getPackIdFromSearch());
+    const onPop = () => {
+      setPackIdFromUrl(getPackIdFromSearch());
+      setBundleIdFromUrl(getBundleIdFromSearch());
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const product = useMemo(() => {
+  const selectedBundle = useMemo<MegaBundlePublic | null>(() => {
+    if (packIdFromUrl) return null;
+    if (initialBundle && (!bundleIdFromUrl || initialBundle.id === bundleIdFromUrl)) {
+      return initialBundle;
+    }
+    if (bundleIdFromUrl) {
+      const found = megaBundles.find((b) => b.id === bundleIdFromUrl);
+      if (found) return found;
+    }
+    if (initialBundle) return initialBundle;
+    const saved = loadPendingOrder();
+    if (saved && (saved.item_type === 'mega_bundle' || saved.bundle_id)) {
+      const targetId = saved.bundle_id || saved.product_id;
+      if (targetId) {
+        return megaBundles.find((b) => b.id === targetId) || null;
+      }
+    }
+    return null;
+  }, [initialBundle, bundleIdFromUrl, packIdFromUrl, megaBundles]);
+
+  const product = useMemo<Product | null>(() => {
+    if (bundleIdFromUrl || selectedBundle) return null;
     if (initialProduct && (!packIdFromUrl || initialProduct.id === packIdFromUrl)) {
       return initialProduct;
     }
@@ -133,11 +184,27 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     }
     if (initialProduct) return initialProduct;
     const saved = loadPendingOrder();
-    if (saved?.product_id) {
+    if (saved?.product_id && saved.item_type !== 'mega_bundle') {
       return products.find((p) => p.id === saved.product_id) || null;
     }
     return null;
-  }, [initialProduct, packIdFromUrl, products]);
+  }, [bundleIdFromUrl, selectedBundle, initialProduct, packIdFromUrl, products]);
+
+  const isBundleItem = Boolean(selectedBundle);
+  const checkoutItemId = selectedBundle?.id || product?.id || '';
+  const checkoutItemName = selectedBundle?.name || product?.name || '';
+  const checkoutItemCategory = selectedBundle ? 'Mega Bundle' : product?.category || '';
+
+  useEffect(() => {
+    if (!checkoutItemId || !checkoutItemName) return;
+    trackAnalyticsEvent({
+      event_type: 'product_view',
+      item_type: isBundleItem ? 'mega_bundle' : 'product',
+      item_id: checkoutItemId,
+      item_name: checkoutItemName,
+      category: checkoutItemCategory,
+    });
+  }, [checkoutItemId, checkoutItemName, checkoutItemCategory, isBundleItem]);
 
   const userRegion = useUserRegion();
   const [detectedLocation, setDetectedLocation] = useState<{
@@ -198,59 +265,15 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
           return data.methods[0]?.id ?? null;
         });
       } catch {
-        setCapabilities({
+        const fallbackCaps = buildPaymentCapabilities({
           detectedCountry: 'UG',
           selectedCountry: 'UG',
-          countryName: 'Uganda',
-          currency: 'UGX',
-          dialCode: '+256',
-          phoneExample: '+256 760 000 000',
-          checkoutAvailable: true,
-          gateway: 'jjuma',
+          gatewayMetadata: null,
           gatewaySource: 'fallback',
-          methods: [
-            {
-              id: 'mtn_momo',
-              name: 'MTN Mobile Money',
-              category: 'mobile_money',
-              subtitle: 'Instant MoMo approval prompt in UGX',
-              supported: true,
-              providers: ['iotec'],
-            },
-            {
-              id: 'airtel_money',
-              name: 'Airtel Money',
-              category: 'mobile_money',
-              subtitle: 'Instant Airtel Money approval prompt in UGX',
-              supported: true,
-              providers: ['iotec'],
-            },
-          ],
-          supportedCountries: [
-            {
-              code: 'UG',
-              name: 'Uganda',
-              currency: 'UGX',
-              dialCode: '+256',
-              phoneExample: '+256 760 000 000',
-              checkoutAvailable: true,
-            },
-          ],
-          allCountryOptions: [
-            {
-              code: 'UG',
-              name: 'Uganda',
-              currency: 'UGX',
-              dialCode: '+256',
-              phoneExample: '+256 760 000 000',
-              checkoutAvailable: true,
-            },
-          ],
-          notice: null,
-          checkedAt: new Date().toISOString(),
         });
-        setSelectedCountry('UG');
-        setSelectedMethod((prev) => prev || 'mtn_momo');
+        setCapabilities(fallbackCaps);
+        setSelectedCountry(fallbackCaps.selectedCountry);
+        setSelectedMethod((prev) => prev || fallbackCaps.methods[0]?.id || 'mtn_momo');
       } finally {
         setCapabilitiesLoading(false);
       }
@@ -273,20 +296,25 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     setDownloadError(null);
     autoDownloadedRef.current = null;
 
-    if (!product?.id) {
+    if (!checkoutItemId) {
       setResult(null);
       setOrderLookup(null);
       return;
     }
 
     const saved = loadPendingOrder();
-    if (
+    const matchesSavedOrder = Boolean(
       saved &&
-      saved.product_id === product.id &&
-      saved.order_reference &&
-      saved.email &&
-      saved.payment_url
-    ) {
+        saved.order_reference &&
+        saved.email &&
+        saved.payment_url &&
+        (isBundleItem
+          ? saved.bundle_id === checkoutItemId ||
+            (saved.item_type === 'mega_bundle' && saved.product_id === checkoutItemId)
+          : saved.item_type !== 'mega_bundle' && saved.product_id === checkoutItemId),
+    );
+
+    if (matchesSavedOrder && saved) {
       setCustomerEmail(saved.email);
       if (saved.customer_name) setCustomerName(saved.customer_name);
       if (saved.customer_phone) setCustomerPhone(saved.customer_phone);
@@ -294,12 +322,17 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
         success: true,
         order_reference: saved.order_reference,
         payment_url: saved.payment_url,
+        item_type: isBundleItem ? 'mega_bundle' : 'product',
         status: normalizePaymentState(saved.status),
       });
       setOrderLookup({
         status: normalizePaymentState(saved.status),
         downloadLocked: normalizePaymentState(saved.status) !== 'paid',
         hasDownloadFile: true,
+        hasStorageFile: false,
+        itemType: isBundleItem ? 'mega_bundle' : 'product',
+        productName: saved.product_name || checkoutItemName,
+        deliveryLinks: [],
         isExternalRedirect: false,
         directRedirectUrl: null,
         downloadUrl: null,
@@ -312,7 +345,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
       setResult(null);
       setOrderLookup(null);
     }
-  }, [product?.id]);
+  }, [checkoutItemId, checkoutItemName, isBundleItem]);
 
   const checkOrderProgress = useCallback(
     async (manual = false) => {
@@ -335,14 +368,18 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
           error?: string;
           order?: {
             order_reference?: string;
+            item_type?: 'product' | 'mega_bundle' | string;
+            product_name?: string;
             amount?: number;
             currency?: string;
             status?: string;
             download_locked?: boolean;
             has_download_file?: boolean;
+            has_storage_file?: boolean;
             is_external_redirect?: boolean;
             direct_redirect_url?: string | null;
             download_url?: string | null;
+            delivery_links?: DeliveryLinkItem[];
             delivery_instructions?: string | null;
             customer_name?: string;
             customer_email?: string;
@@ -368,13 +405,23 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
 
         const normalizedStatus = normalizePaymentState(body.order.status);
         const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
-        const hasFile = body.order.has_download_file !== false;
+        const deliveryLinks = Array.isArray(body.order.delivery_links)
+          ? body.order.delivery_links
+          : [];
+        const hasStorageFile = Boolean(body.order.has_storage_file);
+        const hasFile = body.order.has_download_file !== false || deliveryLinks.length > 0;
         const resolvedOrderRef = body.order.order_reference || result.order_reference;
+        const resolvedItemType: 'product' | 'mega_bundle' =
+          body.order.item_type === 'mega_bundle' ? 'mega_bundle' : 'product';
 
         const nextLookup: OrderLookupStatus = {
           status: normalizedStatus,
           downloadLocked: locked,
           hasDownloadFile: hasFile,
+          hasStorageFile,
+          itemType: resolvedItemType,
+          productName: body.order.product_name || checkoutItemName,
+          deliveryLinks,
           isExternalRedirect: Boolean(body.order.is_external_redirect),
           directRedirectUrl: body.order.direct_redirect_url || null,
           downloadUrl: body.order.download_url || null,
@@ -393,7 +440,13 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
           ...(body.order.customer_phone ? { customer_phone: body.order.customer_phone } : {}),
         });
 
-        if (!locked && (nextLookup.directRedirectUrl || nextLookup.downloadUrl)) {
+        const hasUnlockedPayload = Boolean(
+          nextLookup.directRedirectUrl ||
+            nextLookup.downloadUrl ||
+            nextLookup.deliveryLinks.length > 0,
+        );
+
+        if (!locked && hasUnlockedPayload) {
           setStatusFeedback(null);
           if (hasFile) {
             setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
@@ -416,7 +469,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
         }
       }
     },
-    [result?.order_reference, customerEmail],
+    [result?.order_reference, customerEmail, checkoutItemName],
   );
 
   useEffect(() => {
@@ -589,11 +642,12 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
 
   useEffect(() => {
     if (
-      !product?.name ||
+      !checkoutItemName ||
       !result?.order_reference ||
       !orderLookup ||
       orderLookup.status !== 'paid' ||
       orderLookup.downloadLocked ||
+      orderLookup.deliveryLinks.length > 0 ||
       (!orderLookup.downloadUrl && !orderLookup.directRedirectUrl) ||
       !orderLookup.hasDownloadFile
     ) {
@@ -611,14 +665,21 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     updatePendingOrder({ auto_downloaded_at: Date.now() });
     void startDownload(
       orderLookup.downloadUrl || '',
-      product.name,
+      checkoutItemName,
       orderLookup.directRedirectUrl,
     );
-  }, [product?.name, result?.order_reference, orderLookup, startDownload]);
+  }, [checkoutItemName, result?.order_reference, orderLookup, startDownload]);
 
-  const priceInfo = product
-    ? parsePriceInfo(product.price, product.usd_price)
-    : { currency: 'UGX' as const, amount: null, formatted: 'Price on request', hasPrice: false };
+  const priceInfo = selectedBundle
+    ? {
+        currency: 'UGX' as const,
+        amount: selectedBundle.price_ugx > 0 ? selectedBundle.price_ugx : null,
+        formatted: formatUgx(selectedBundle.price_ugx),
+        hasPrice: selectedBundle.price_ugx > 0,
+      }
+    : product
+      ? parsePriceInfo(product.price, product.usd_price)
+      : { currency: 'UGX' as const, amount: null, formatted: 'Price on request', hasPrice: false };
 
   const activeRegionCode =
     selectedCountry || capabilities?.selectedCountry || detectedLocation.countryCode || 'UG';
@@ -642,7 +703,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!product) return;
+    if (!checkoutItemId) return;
     setError(null);
     setStatusFeedback(null);
 
@@ -660,12 +721,28 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     }
 
     setSubmitting(true);
+    trackAnalyticsEvent(
+      {
+        event_type: 'checkout_start',
+        item_type: selectedBundle ? 'mega_bundle' : 'product',
+        item_id: checkoutItemId,
+        item_name: checkoutItemName,
+        category: checkoutItemCategory,
+        amount: priceInfo.amount ?? undefined,
+        currency: priceInfo.currency,
+        metadata: {
+          payment_method: activeMethodOption.id,
+          country_code: capabilities.selectedCountry,
+        },
+      },
+      { flushNow: true },
+    );
     try {
       const response = await fetch('/api/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          packId: product.id,
+          ...(selectedBundle ? { bundleId: selectedBundle.id } : { packId: checkoutItemId }),
           customerName: customerName.trim(),
           customerEmail: customerEmail.trim(),
           customerPhone: customerPhone.trim(),
@@ -693,8 +770,10 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
           email: customerEmail.trim(),
           customer_name: customerName.trim(),
           customer_phone: customerPhone.trim(),
-          product_id: product.id,
-          product_name: product.name,
+          product_id: checkoutItemId,
+          ...(selectedBundle ? { bundle_id: selectedBundle.id } : {}),
+          item_type: selectedBundle ? 'mega_bundle' : 'product',
+          product_name: checkoutItemName,
           payment_url: data.payment_url,
           amount_formatted: priceInfo.formatted,
           status: 'pending',
@@ -708,6 +787,10 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
         status: 'pending',
         downloadLocked: true,
         hasDownloadFile: true,
+        hasStorageFile: false,
+        itemType: selectedBundle ? 'mega_bundle' : 'product',
+        productName: checkoutItemName,
+        deliveryLinks: [],
         isExternalRedirect: false,
         directRedirectUrl: null,
         downloadUrl: null,
@@ -747,15 +830,26 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
   };
 
   const handleStartDownload = async () => {
-    if ((!orderLookup?.downloadUrl && !orderLookup?.directRedirectUrl) || !product) return;
+    if ((!orderLookup?.downloadUrl && !orderLookup?.directRedirectUrl) || !checkoutItemId) return;
+    trackAnalyticsEvent(
+      {
+        event_type: 'download_click',
+        item_type: selectedBundle ? 'mega_bundle' : 'product',
+        item_id: checkoutItemId,
+        item_name: checkoutItemName,
+        category: checkoutItemCategory,
+        metadata: result?.order_reference ? { order_reference: result.order_reference } : undefined,
+      },
+      { flushNow: true },
+    );
     await startDownload(
       orderLookup.downloadUrl || '',
-      product.name,
+      checkoutItemName,
       orderLookup.directRedirectUrl,
     );
   };
 
-  if (catalogLoading && !product) {
+  if (catalogLoading && !selectedBundle && !product) {
     return (
       <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
         <div className="h-5 w-32 rounded bg-[#171922] animate-pulse" />
@@ -767,7 +861,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     );
   }
 
-  if (!product) {
+  if (!selectedBundle && !product) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-14 sm:px-6 lg:px-8">
         <div className="rounded-xl border border-[#232734] bg-[#111217] p-8 text-center">
@@ -799,26 +893,30 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
     );
   }
 
-  const coverUrl = sanitizeHttpUrl(product.cover);
-  const directOrderLink = sanitizeHttpUrl(product.order_link);
-  const isDrop = isDjDropsProduct(product);
-  const isSoftware = isDjSoftwareProduct(product);
+  const coverUrl = sanitizeHttpUrl(
+    selectedBundle ? selectedBundle.cover_url : product?.cover,
+  );
+  const directOrderLink = product ? sanitizeHttpUrl(product.order_link) : '';
+  const isDrop = product ? isDjDropsProduct(product) : false;
+  const isSoftware = product ? isDjSoftwareProduct(product) : false;
   const currentPaymentStatus: OrderPaymentState = orderLookup?.status || 'pending';
+  const hasDeliveryLinks = (orderLookup?.deliveryLinks?.length || 0) > 0;
   const isPaidUnlocked =
     currentPaymentStatus === 'paid' &&
     !orderLookup?.downloadLocked &&
-    Boolean(orderLookup?.downloadUrl || orderLookup?.directRedirectUrl);
-  const hasDownloadFile = orderLookup?.hasDownloadFile !== false;
+    Boolean(orderLookup?.downloadUrl || orderLookup?.directRedirectUrl || hasDeliveryLinks);
+  const hasDownloadFile = orderLookup?.hasDownloadFile !== false || hasDeliveryLinks;
+  const hasStorageFile = Boolean(orderLookup?.hasStorageFile);
   const isDriveRedirect = Boolean(orderLookup?.isExternalRedirect || orderLookup?.directRedirectUrl);
 
   const whatsappContact = buildWhatsAppUrl(
     settings.whatsapp,
-    `Hello One Music Store, I want to order "${product.name}" (${priceInfo.formatted}).`,
+    `Hello One Music Store, I want to order "${checkoutItemName}" (${priceInfo.formatted}).`,
   );
 
   const confirmedWhatsAppUrl = buildPaymentConfirmedWhatsAppUrl(settings.whatsapp, {
     order_reference: result?.order_reference,
-    product_name: product.name,
+    product_name: checkoutItemName,
     amount: orderLookup?.amount ?? priceInfo.amount,
     currency: orderLookup?.currency ?? priceInfo.currency,
     customer_name: orderLookup?.customerName || customerName,
@@ -848,11 +946,13 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
         ? 'bg-emerald-500'
         : 'bg-blue-500';
 
-  const backTarget: SectionSlug = isDrop
-    ? 'dj-drops'
-    : isSoftware
-      ? 'dj-software'
-      : 'music-library';
+  const backTarget: SectionSlug = isBundleItem
+    ? 'music-library'
+    : isDrop
+      ? 'dj-drops'
+      : isSoftware
+        ? 'dj-software'
+        : 'music-library';
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
@@ -1037,10 +1137,37 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
 
               {isPaidUnlocked ? (
                 <div className="space-y-3">
-                  {hasDownloadFile ? (
+                  {hasDeliveryLinks && orderLookup?.deliveryLinks && (
+                    <UnlockedDeliveryLinks
+                      links={orderLookup.deliveryLinks}
+                      itemName={orderLookup.productName || checkoutItemName}
+                      itemId={checkoutItemId}
+                      itemType={isBundleItem || orderLookup.itemType === 'mega_bundle' ? 'mega_bundle' : 'product'}
+                      orderReference={result.order_reference}
+                      isMegaBundle={isBundleItem || orderLookup.itemType === 'mega_bundle'}
+                    />
+                  )}
+
+                  {((hasStorageFile && orderLookup?.downloadUrl) ||
+                    (!hasDeliveryLinks && hasDownloadFile)) && (
                     orderLookup?.directRedirectUrl ? (
                       <a
                         href={orderLookup.directRedirectUrl}
+                        onClick={() =>
+                          trackAnalyticsEvent(
+                            {
+                              event_type: 'download_click',
+                              item_type: isBundleItem ? 'mega_bundle' : 'product',
+                              item_id: checkoutItemId,
+                              item_name: checkoutItemName,
+                              category: checkoutItemCategory,
+                              metadata: result?.order_reference
+                                ? { order_reference: result.order_reference }
+                                : undefined,
+                            },
+                            { flushNow: true },
+                          )
+                        }
                         className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-500"
                       >
                         <ExternalLink className="h-4 w-4" />
@@ -1068,13 +1195,17 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
                             <span>
                               {downloadStage === 'completed'
                                 ? 'Download Files Again'
-                                : 'Download Files Now'}
+                                : hasDeliveryLinks
+                                  ? 'Download Included Archive File'
+                                  : 'Download Files Now'}
                             </span>
                           </>
                         )}
                       </button>
                     )
-                  ) : (
+                  )}
+
+                  {!hasDeliveryLinks && !hasDownloadFile && (
                     <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
                       Payment confirmed! Click the WhatsApp link below with your customer &amp; order
                       details to receive your pack link immediately.
@@ -1155,7 +1286,7 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
               {directOrderLink ? (
                 <>
                   <p className="text-sm text-zinc-300">
-                    Continue to JJuma Pay to complete payment for <strong>{product.name}</strong>,
+                    Continue to JJuma Pay to complete payment for <strong>{checkoutItemName}</strong>,
                     or reach out on WhatsApp if you need assistance.
                   </p>
                   <a
@@ -1477,56 +1608,79 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
             {coverUrl ? (
               <img
                 src={coverUrl}
-                alt={`${product.name} artwork`}
+                alt={`${checkoutItemName} artwork`}
                 referrerPolicy="no-referrer"
                 className="aspect-[4/3] w-full object-cover"
               />
             ) : (
               <div className="flex aspect-[4/3] w-full flex-col items-center justify-center gap-2 text-blue-400">
-                {isDrop ? (
+                {selectedBundle ? (
+                  <Layers className="h-8 w-8" />
+                ) : isDrop ? (
                   <Mic2 className="h-8 w-8" />
                 ) : isSoftware ? (
                   <Monitor className="h-8 w-8" />
                 ) : (
                   <Disc3 className="h-8 w-8" />
                 )}
-                <span className="text-xs text-zinc-400">{product.category}</span>
+                <span className="text-xs text-zinc-400">
+                  {selectedBundle ? 'Mega Bundle' : product?.category || 'Music Pack'}
+                </span>
               </div>
             )}
           </div>
 
           <div className="mt-4">
             <div className="flex items-center gap-2 text-xs font-medium text-blue-400">
-              <span>{product.category || 'Music Pack'}</span>
-              {typeof product.track_count === 'number' && product.track_count > 0 && (
+              <span>{selectedBundle ? 'Mega Bundle' : product?.category || 'Music Pack'}</span>
+              {selectedBundle ? (
                 <>
                   <span aria-hidden="true" className="text-zinc-600">
                     ·
                   </span>
-                  <span className="tabular-nums text-zinc-400">{product.track_count} Tracks</span>
+                  <span className="tabular-nums text-zinc-400">
+                    {selectedBundle.link_count}{' '}
+                    {selectedBundle.link_count === 1 ? 'Folder' : 'Folders'}
+                  </span>
                 </>
+              ) : (
+                typeof product?.track_count === 'number' &&
+                product.track_count > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-zinc-600">
+                      ·
+                    </span>
+                    <span className="tabular-nums text-zinc-400">{product.track_count} Tracks</span>
+                  </>
+                )
               )}
             </div>
 
             <h2 className="mt-1 font-display text-lg font-semibold text-white">
-              {product.name}
+              {checkoutItemName}
             </h2>
 
-            {product.description && (
+            {(selectedBundle?.description || product?.description) && (
               <p className="mt-2 text-xs leading-relaxed text-zinc-400 line-clamp-3">
-                {product.description}
+                {selectedBundle?.description || product?.description}
               </p>
             )}
           </div>
 
           <div className="mt-5 space-y-2.5 border-t border-[#1D202C] pt-4 text-sm">
             <div className="flex items-center justify-between text-zinc-400">
-              <span>Pack price</span>
+              <span>{selectedBundle ? 'Bundle price' : 'Pack price'}</span>
               <span className="font-mono-tabular text-zinc-200">{priceInfo.formatted}</span>
             </div>
             <div className="flex items-center justify-between text-zinc-400">
               <span>Delivery</span>
-              <span className="text-emerald-400 font-medium">Instant digital link</span>
+              <span className="text-emerald-400 font-medium">
+                {selectedBundle
+                  ? `${selectedBundle.link_count} Google Drive ${
+                      selectedBundle.link_count === 1 ? 'link' : 'links'
+                    }`
+                  : 'Instant digital link'}
+              </span>
             </div>
             <div className="flex items-center justify-between border-t border-[#1D202C] pt-3">
               <span className="font-semibold text-white">Total due</span>
@@ -1540,7 +1694,12 @@ export function CheckoutPage({ initialProduct, onNavigate }: CheckoutPageProps) 
             <p className="font-semibold text-zinc-200">How instant delivery works</p>
             <p>1. Pay securely using your regional JJuma Pay payment option.</p>
             <p>2. JJuma Pay confirms payment with our backend webhook.</p>
-            <p>3. You are automatically sent to your Google Drive pack.</p>
+            <p>
+              3.{' '}
+              {selectedBundle
+                ? 'All included Google Drive folder links & copy buttons unlock right on screen.'
+                : 'Your verified Google Drive download & copy links unlock right on screen.'}
+            </p>
           </div>
         </aside>
       </div>

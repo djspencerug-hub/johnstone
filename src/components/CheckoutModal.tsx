@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackAnalyticsEvent } from '../lib/analytics';
+import { UnlockedDeliveryLinks } from './UnlockedDeliveryLinks';
 import {
   clearPendingOrder,
   loadPendingOrder,
@@ -26,7 +28,7 @@ import {
   parsePriceInfo,
   sanitizeHttpUrl,
 } from '../lib/supabase';
-import type { CheckoutResult, Product } from '../types/store';
+import type { CheckoutResult, DeliveryLinkItem, Product } from '../types/store';
 
 interface CheckoutModalProps {
   product: Product | null;
@@ -47,6 +49,10 @@ interface OrderLookupStatus {
   status: OrderPaymentState;
   downloadLocked: boolean;
   hasDownloadFile: boolean;
+  hasStorageFile: boolean;
+  itemType: 'product' | 'mega_bundle';
+  productName?: string;
+  deliveryLinks: DeliveryLinkItem[];
   isExternalRedirect: boolean;
   directRedirectUrl: string | null;
   downloadUrl: string | null;
@@ -132,6 +138,10 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         status: normalizePaymentState(saved.status),
         downloadLocked: normalizePaymentState(saved.status) !== 'paid',
         hasDownloadFile: true,
+        hasStorageFile: false,
+        itemType: saved.item_type === 'mega_bundle' ? 'mega_bundle' : 'product',
+        productName: saved.product_name || product.name,
+        deliveryLinks: [],
         isExternalRedirect: false,
         directRedirectUrl: null,
         downloadUrl: null,
@@ -167,14 +177,18 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           error?: string;
           order?: {
             order_reference?: string;
+            item_type?: 'product' | 'mega_bundle' | string;
+            product_name?: string;
             amount?: number;
             currency?: string;
             status?: string;
             download_locked?: boolean;
             has_download_file?: boolean;
+            has_storage_file?: boolean;
             is_external_redirect?: boolean;
             direct_redirect_url?: string | null;
             download_url?: string | null;
+            delivery_links?: DeliveryLinkItem[];
             delivery_instructions?: string | null;
             customer_name?: string;
             customer_email?: string;
@@ -200,13 +214,21 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
         const normalizedStatus = normalizePaymentState(body.order.status);
         const locked = normalizedStatus !== 'paid' || body.order.download_locked !== false;
-        const hasFile = body.order.has_download_file !== false;
+        const deliveryLinks = Array.isArray(body.order.delivery_links)
+          ? body.order.delivery_links
+          : [];
+        const hasStorageFile = Boolean(body.order.has_storage_file);
+        const hasFile = body.order.has_download_file !== false || deliveryLinks.length > 0;
         const resolvedOrderRef = body.order.order_reference || result.order_reference;
 
         const nextLookup: OrderLookupStatus = {
           status: normalizedStatus,
           downloadLocked: locked,
           hasDownloadFile: hasFile,
+          hasStorageFile,
+          itemType: body.order.item_type === 'mega_bundle' ? 'mega_bundle' : 'product',
+          productName: body.order.product_name || product?.name,
+          deliveryLinks,
           isExternalRedirect: Boolean(body.order.is_external_redirect),
           directRedirectUrl: body.order.direct_redirect_url || null,
           downloadUrl: body.order.download_url || null,
@@ -225,7 +247,12 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
           ...(body.order.customer_phone ? { customer_phone: body.order.customer_phone } : {}),
         });
 
-        if (!locked && (nextLookup.directRedirectUrl || nextLookup.downloadUrl)) {
+        if (
+          !locked &&
+          (nextLookup.directRedirectUrl ||
+            nextLookup.downloadUrl ||
+            nextLookup.deliveryLinks.length > 0)
+        ) {
           setStatusFeedback(null);
           if (hasFile) {
             setDownloadStage((prev) => (prev === 'locked' || prev === 'error' ? 'ready' : prev));
@@ -248,7 +275,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         }
       }
     },
-    [result?.order_reference, customerEmail],
+    [result?.order_reference, customerEmail, product?.name],
   );
 
   useEffect(() => {
@@ -301,6 +328,18 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
     }
 
     setSubmitting(true);
+    trackAnalyticsEvent(
+      {
+        event_type: 'checkout_start',
+        item_type: 'product',
+        item_id: product.id,
+        item_name: product.name,
+        category: product.category,
+        amount: priceInfo.amount ?? undefined,
+        currency: priceInfo.currency,
+      },
+      { flushNow: true },
+    );
     try {
       const response = await fetch('/api/checkout', {
         method: 'POST',
@@ -347,6 +386,10 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
         status: 'pending',
         downloadLocked: true,
         hasDownloadFile: true,
+        hasStorageFile: false,
+        itemType: 'product',
+        productName: product.name,
+        deliveryLinks: [],
         isExternalRedirect: false,
         directRedirectUrl: null,
         downloadUrl: null,
@@ -520,6 +563,17 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
   const handleStartDownload = async () => {
     if ((!orderLookup?.downloadUrl && !orderLookup?.directRedirectUrl) || !product) return;
+    trackAnalyticsEvent(
+      {
+        event_type: 'download_click',
+        item_type: orderLookup.itemType,
+        item_id: product.id,
+        item_name: product.name,
+        category: product.category,
+        metadata: result?.order_reference ? { order_reference: result.order_reference } : undefined,
+      },
+      { flushNow: true },
+    );
     await startDownload(
       orderLookup.downloadUrl || '',
       product.name,
@@ -534,6 +588,7 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
       !orderLookup ||
       orderLookup.status !== 'paid' ||
       orderLookup.downloadLocked ||
+      orderLookup.deliveryLinks.length > 0 ||
       (!orderLookup.downloadUrl && !orderLookup.directRedirectUrl) ||
       !orderLookup.hasDownloadFile
     ) {
@@ -557,11 +612,13 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
   }, [product?.name, result?.order_reference, orderLookup, startDownload]);
 
   const currentPaymentStatus: OrderPaymentState = orderLookup?.status || 'pending';
+  const hasDeliveryLinks = (orderLookup?.deliveryLinks?.length || 0) > 0;
   const isPaidUnlocked =
     currentPaymentStatus === 'paid' &&
     !orderLookup?.downloadLocked &&
-    Boolean(orderLookup?.downloadUrl || orderLookup?.directRedirectUrl);
-  const hasDownloadFile = orderLookup?.hasDownloadFile !== false;
+    Boolean(orderLookup?.downloadUrl || orderLookup?.directRedirectUrl || hasDeliveryLinks);
+  const hasDownloadFile = orderLookup?.hasDownloadFile !== false || hasDeliveryLinks;
+  const hasStorageFile = Boolean(orderLookup?.hasStorageFile);
   const isDriveRedirect = Boolean(orderLookup?.isExternalRedirect || orderLookup?.directRedirectUrl);
 
   const confirmedWhatsAppUrl = buildPaymentConfirmedWhatsAppUrl(settings.whatsapp, {
@@ -764,10 +821,38 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
 
             {isPaidUnlocked ? (
               <div className="space-y-2.5">
-                {hasDownloadFile ? (
+                {hasDeliveryLinks && orderLookup?.deliveryLinks && (
+                  <UnlockedDeliveryLinks
+                    links={orderLookup.deliveryLinks}
+                    itemName={orderLookup.productName || product.name}
+                    itemId={product.id}
+                    itemType={orderLookup.itemType === 'mega_bundle' ? 'mega_bundle' : 'product'}
+                    orderReference={result.order_reference}
+                    isMegaBundle={orderLookup.itemType === 'mega_bundle'}
+                    compact
+                  />
+                )}
+
+                {((hasStorageFile && orderLookup?.downloadUrl) ||
+                  (!hasDeliveryLinks && hasDownloadFile)) && (
                   orderLookup?.directRedirectUrl ? (
                     <a
                       href={orderLookup.directRedirectUrl}
+                      onClick={() =>
+                        trackAnalyticsEvent(
+                          {
+                            event_type: 'download_click',
+                            item_type: orderLookup.itemType,
+                            item_id: product.id,
+                            item_name: product.name,
+                            category: product.category,
+                            metadata: result?.order_reference
+                              ? { order_reference: result.order_reference }
+                              : undefined,
+                          },
+                          { flushNow: true },
+                        )
+                      }
                       className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500"
                     >
                       <ExternalLink className="h-4 w-4" />
@@ -795,13 +880,17 @@ export function CheckoutModal({ product, onClose, onViewOrder }: CheckoutModalPr
                           <span>
                             {downloadStage === 'completed'
                               ? 'Download Files Again'
-                              : 'Download Files Now'}
+                              : hasDeliveryLinks
+                                ? 'Download Included Archive File'
+                                : 'Download Files Now'}
                           </span>
                         </>
                       )}
                     </button>
                   )
-                ) : (
+                )}
+
+                {!hasDeliveryLinks && !hasDownloadFile && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
                     Payment confirmed! No Google Drive link has been attached to{' '}
                     <strong>{product.name}</strong> yet — click the WhatsApp link below with your

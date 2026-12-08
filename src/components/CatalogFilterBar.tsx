@@ -1,5 +1,6 @@
 import React from 'react';
 import { Search, X } from 'lucide-react';
+import type { CatalogSortOption } from '../lib/popularity';
 
 export interface FilterOption {
   id: string;
@@ -7,7 +8,7 @@ export interface FilterOption {
   count: number;
 }
 
-export type SortOption = 'featured' | 'az' | 'price-asc' | 'price-desc';
+export type SortOption = CatalogSortOption;
 
 interface CatalogFilterBarProps {
   search: string;
@@ -62,12 +63,14 @@ export function CatalogFilterBar({
             value={sortBy}
             onChange={(e) => onSortChange(e.target.value as SortOption)}
             aria-label="Sort products"
-            className="min-h-[42px] rounded-lg border border-[#232734] bg-[#111217] px-3.5 py-2 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none sm:w-48"
+            className="min-h-[42px] rounded-lg border border-[#232734] bg-[#111217] px-3.5 py-2 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none sm:w-52"
           >
-            <option value="featured">Featured order</option>
+            <option value="most_popular">Most Popular</option>
+            <option value="newest">Newest First</option>
+            <option value="price_asc">Price (Low–High)</option>
+            <option value="price_desc">Price (High–Low)</option>
+            <option value="manual">Featured / Manual</option>
             <option value="az">Name (A–Z)</option>
-            <option value="price-asc">Price (Low–High)</option>
-            <option value="price-desc">Price (High–Low)</option>
           </select>
 
           {hasActiveControls && (

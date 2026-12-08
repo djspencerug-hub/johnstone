@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Monitor } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import { isDjSoftwareProduct, matchesProductSearch, parsePriceInfo } from '../lib/supabase';
+import { trackSearchQuery } from '../lib/analytics';
+import { normalizeSortMode, sortCatalogProducts } from '../lib/popularity';
+import { isDjSoftwareProduct, matchesProductSearch } from '../lib/supabase';
 import { Breadcrumb, type BreadcrumbItem } from '../components/Breadcrumb';
 import { ProductCard } from '../components/ProductCard';
 import {
@@ -17,10 +19,19 @@ interface DjSoftwarePageProps {
 }
 
 export function DjSoftwarePage({ onNavigate, onOrder }: DjSoftwarePageProps) {
-  const { products, loading, error, searchQuery, setSearchQuery, refreshStore } = useStore();
+  const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } = useStore();
   const [search, setSearch] = useState('');
   const [activeFilter, setActiveFilter] = useState<string>('All');
-  const [sortBy, setSortBy] = useState<SortOption>('featured');
+  const [sortBy, setSortBy] = useState<SortOption>(() =>
+    normalizeSortMode(settings.default_sort_mode),
+  );
+  const userChangedSortRef = useRef(false);
+
+  useEffect(() => {
+    if (!userChangedSortRef.current) {
+      setSortBy(normalizeSortMode(settings.default_sort_mode));
+    }
+  }, [settings.default_sort_mode]);
 
   const allSoftware = useMemo(
     () => products.filter((p) => p.published && isDjSoftwareProduct(p)),
@@ -73,25 +84,17 @@ export function DjSoftwarePage({ onNavigate, onOrder }: DjSoftwarePageProps) {
       return matchesFilter && matchesLocal && matchesGlobal;
     });
 
-    if (sortBy === 'az') {
-      return [...list].sort((a, b) => a.name.localeCompare(b.name));
-    }
-    if (sortBy === 'price-asc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        return pa - pb;
-      });
-    }
-    if (sortBy === 'price-desc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? -1;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? -1;
-        return pb - pa;
-      });
-    }
-    return list;
+    return sortCatalogProducts(list, sortBy);
   }, [allSoftware, search, searchQuery, activeFilter, sortBy]);
+
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      trackSearchQuery(trimmed, softwareItems.length, '/dj-software');
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [search, softwareItems.length]);
 
   const breadcrumbItems = useMemo<BreadcrumbItem[]>(() => {
     const base: BreadcrumbItem[] = [
@@ -132,7 +135,10 @@ export function DjSoftwarePage({ onNavigate, onOrder }: DjSoftwarePageProps) {
           searchPlaceholder="Search DJ software..."
           searchAriaLabel="Search DJ software"
           sortBy={sortBy}
-          onSortChange={setSortBy}
+          onSortChange={(nextSort) => {
+            userChangedSortRef.current = true;
+            setSortBy(nextSort);
+          }}
           filters={filters}
           activeFilter={activeFilter}
           onFilterChange={setActiveFilter}

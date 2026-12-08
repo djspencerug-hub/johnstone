@@ -10,17 +10,28 @@ import {
   sanitizeHttpUrl,
 } from '../lib/supabase';
 import heroDjStudioImg from '../assets/images/hero_dj_studio_1795917097677.jpg';
+import { MegaBundleCard } from '../components/MegaBundleCard';
 import { ProductCard } from '../components/ProductCard';
-import type { Product, SectionSlug } from '../types/store';
+import { normalizeSortMode, sortCatalogProducts, sortMegaBundles } from '../lib/popularity';
+import type { MegaBundlePublic, Product, SectionSlug } from '../types/store';
 
 interface HomePageProps {
   onNavigate: (route: SectionSlug) => void;
   onOrder: (product: Product) => void;
+  onOrderBundle?: (bundle: MegaBundlePublic) => void;
 }
 
-export function HomePage({ onNavigate, onOrder }: HomePageProps) {
-  const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } =
-    useStore();
+export function HomePage({ onNavigate, onOrder, onOrderBundle }: HomePageProps) {
+  const {
+    products,
+    megaBundles,
+    settings,
+    loading,
+    error,
+    searchQuery,
+    setSearchQuery,
+    refreshStore,
+  } = useStore();
 
   const published = products.filter((p) => p.published);
   const libraryProducts = published.filter(isMusicLibraryProduct);
@@ -33,7 +44,23 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
   const libraryCount = matchingProducts.filter(isMusicLibraryProduct).length;
   const softwareCount = matchingProducts.filter(isDjSoftwareProduct).length;
 
-  const displayedProducts = hasGlobalSearch ? matchingProducts : libraryProducts;
+  const defaultSortMode = normalizeSortMode(settings.default_sort_mode);
+  const gq = searchQuery.trim().toLowerCase();
+  const displayedBundles = sortMegaBundles(
+    megaBundles.filter((b) => {
+      if (!b.is_active || !b.show_on_storefront || b.price_ugx <= 0 || b.link_count <= 0) {
+        return false;
+      }
+      if (!hasGlobalSearch) return true;
+      return `${b.name} ${b.description} mega bundle`.toLowerCase().includes(gq);
+    }),
+    defaultSortMode,
+  );
+
+  const displayedProducts = sortCatalogProducts(
+    hasGlobalSearch ? matchingProducts : libraryProducts,
+    defaultSortMode,
+  );
   const previewUrl = sanitizeHttpUrl(settings.preview_link);
   const showPreview = settings.preview_enabled && Boolean(previewUrl);
   const whatsappUrl = buildWhatsAppUrl(
@@ -209,10 +236,10 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
             </h2>
             <p className="mt-1 text-sm text-zinc-400">
               {hasGlobalSearch
-                ? `Showing ${displayedProducts.length} ${
-                    displayedProducts.length === 1 ? 'product' : 'products'
+                ? `Showing ${displayedProducts.length + displayedBundles.length} ${
+                    displayedProducts.length + displayedBundles.length === 1 ? 'item' : 'items'
                   } matching "${searchQuery.trim()}" across all categories.`
-                : 'Live DJ music packs synced directly with the One Music Store Music Library catalog.'}
+                : 'Live DJ music packs and Mega Bundles synced directly with the One Music Store Music Library catalog.'}
             </p>
           </div>
           {hasGlobalSearch ? (
@@ -256,16 +283,42 @@ export function HomePage({ onNavigate, onOrder }: HomePageProps) {
               />
             ))}
           </div>
-        ) : displayedProducts.length > 0 ? (
-          <div className="mt-6 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-            {displayedProducts.map((product, index) => (
-              <ProductCard
-                key={product.id}
-                product={product}
-                onOrder={onOrder}
-                index={index}
-              />
-            ))}
+        ) : displayedProducts.length > 0 || displayedBundles.length > 0 ? (
+          <div className="mt-6 space-y-8">
+            {displayedBundles.length > 0 && onOrderBundle && (
+              <div>
+                <div className="mb-3 flex items-baseline justify-between gap-4">
+                  <h3 className="font-display text-lg font-semibold text-zinc-100">Mega Bundles</h3>
+                  <span className="font-mono-tabular text-xs text-zinc-400">
+                    {displayedBundles.length}{' '}
+                    {displayedBundles.length === 1 ? 'bundle' : 'bundles'}
+                  </span>
+                </div>
+                <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                  {displayedBundles.map((bundle, index) => (
+                    <MegaBundleCard
+                      key={bundle.id}
+                      bundle={bundle}
+                      onOrder={onOrderBundle}
+                      index={index}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {displayedProducts.length > 0 && (
+              <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {displayedProducts.map((product, index) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    onOrder={onOrder}
+                    index={index}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         ) : (
           <div className="mt-6 rounded-xl border border-dashed border-[#2A2F3F] bg-[#111217] p-10 text-center">

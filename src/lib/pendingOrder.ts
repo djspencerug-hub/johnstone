@@ -4,6 +4,8 @@ export interface SavedCheckoutOrder {
   customer_name?: string;
   customer_phone?: string;
   product_id: string;
+  bundle_id?: string;
+  item_type?: 'product' | 'mega_bundle';
   product_name: string;
   payment_url: string;
   amount_formatted?: string;
@@ -53,6 +55,8 @@ export function loadPendingOrder(): SavedCheckoutOrder | null {
       customer_phone:
         typeof parsed.customer_phone === 'string' ? parsed.customer_phone.trim() : undefined,
       product_id: typeof parsed.product_id === 'string' ? parsed.product_id : '',
+      bundle_id: typeof parsed.bundle_id === 'string' ? parsed.bundle_id : undefined,
+      item_type: parsed.item_type === 'mega_bundle' ? 'mega_bundle' : 'product',
       product_name: typeof parsed.product_name === 'string' ? parsed.product_name : 'Digital Pack',
       payment_url: typeof parsed.payment_url === 'string' ? parsed.payment_url : '',
       amount_formatted:

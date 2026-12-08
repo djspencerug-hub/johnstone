@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AFRICAN_COUNTRIES_BY_CODE } from '../lib/africanCatalog';
 
 export type RegionDetectionSource = 'ip' | 'timezone' | 'browser_locale' | 'default';
 
@@ -19,33 +20,61 @@ const SESSION_CACHE_KEY = 'oms_user_region_v1';
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 const TIMEZONE_TO_COUNTRY: Record<string, string> = {
-  'Africa/Kampala': 'UG',
-  'Africa/Nairobi': 'KE',
-  'Africa/Dar_es_Salaam': 'TZ',
-  'Africa/Kigali': 'RW',
-  'Africa/Accra': 'GH',
-  'Africa/Lagos': 'NG',
-  'Africa/Johannesburg': 'ZA',
-  'Africa/Addis_Ababa': 'ET',
+  'Africa/Algiers': 'DZ',
+  'Africa/Luanda': 'AO',
+  'Africa/Porto-Novo': 'BJ',
+  'Africa/Gaborone': 'BW',
+  'Africa/Ouagadougou': 'BF',
   'Africa/Bujumbura': 'BI',
-  'Africa/Juba': 'SS',
+  'Atlantic/Cape_Verde': 'CV',
+  'Africa/Douala': 'CM',
+  'Africa/Bangui': 'CF',
+  'Africa/Ndjamena': 'TD',
+  'Indian/Comoro': 'KM',
+  'Africa/Brazzaville': 'CG',
   'Africa/Kinshasa': 'CD',
   'Africa/Lubumbashi': 'CD',
-  'Africa/Lusaka': 'ZM',
+  'Africa/Abidjan': 'CI',
+  'Africa/Djibouti': 'DJ',
   'Africa/Cairo': 'EG',
-  'Europe/London': 'GB',
-  'Europe/Berlin': 'DE',
-  'Europe/Paris': 'FR',
-  'Europe/Amsterdam': 'NL',
-  'America/New_York': 'US',
-  'America/Chicago': 'US',
-  'America/Denver': 'US',
-  'America/Los_Angeles': 'US',
-  'America/Phoenix': 'US',
-  'America/Toronto': 'CA',
-  'America/Vancouver': 'CA',
-  'Asia/Dubai': 'AE',
-  'Australia/Sydney': 'AU',
+  'Africa/Malabo': 'GQ',
+  'Africa/Asmara': 'ER',
+  'Africa/Mbabane': 'SZ',
+  'Africa/Addis_Ababa': 'ET',
+  'Africa/Libreville': 'GA',
+  'Africa/Banjul': 'GM',
+  'Africa/Accra': 'GH',
+  'Africa/Conakry': 'GN',
+  'Africa/Bissau': 'GW',
+  'Africa/Nairobi': 'KE',
+  'Africa/Maseru': 'LS',
+  'Africa/Monrovia': 'LR',
+  'Africa/Tripoli': 'LY',
+  'Indian/Antananarivo': 'MG',
+  'Africa/Blantyre': 'MW',
+  'Africa/Bamako': 'ML',
+  'Africa/Nouakchott': 'MR',
+  'Indian/Mauritius': 'MU',
+  'Africa/Casablanca': 'MA',
+  'Africa/Maputo': 'MZ',
+  'Africa/Windhoek': 'NA',
+  'Africa/Niamey': 'NE',
+  'Africa/Lagos': 'NG',
+  'Africa/Kigali': 'RW',
+  'Africa/Sao_Tome': 'ST',
+  'Africa/Dakar': 'SN',
+  'Indian/Mahe': 'SC',
+  'Africa/Freetown': 'SL',
+  'Africa/Mogadishu': 'SO',
+  'Africa/Johannesburg': 'ZA',
+  'Africa/Juba': 'SS',
+  'Africa/Khartoum': 'SD',
+  'Africa/Dar_es_Salaam': 'TZ',
+  'Africa/Lome': 'TG',
+  'Africa/Tunis': 'TN',
+  'Africa/Kampala': 'UG',
+  'Africa/Lusaka': 'ZM',
+  'Africa/Harare': 'ZW',
 };
 
 function normalizeIsoCountry(raw?: string | null): string | null {
@@ -58,6 +87,7 @@ function normalizeIsoCountry(raw?: string | null): string | null {
 
 export function resolveCountryName(countryCode: string | null): string | null {
   if (!countryCode) return null;
+  if (countryCode.toUpperCase() === 'INTL') return 'International / Card';
   try {
     if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
       const display = new Intl.DisplayNames(['en'], { type: 'region' });
@@ -72,7 +102,7 @@ export function resolveCountryName(countryCode: string | null): string | null {
   return countryCode;
 }
 
-function detectFromTimezone(): string | null {
+export function detectAfricanTimezoneCountry(): string | null {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
     return normalizeIsoCountry(TIMEZONE_TO_COUNTRY[tz]);
@@ -81,33 +111,9 @@ function detectFromTimezone(): string | null {
   }
 }
 
-function detectFromBrowserLocale(): string | null {
-  if (typeof navigator === 'undefined') return null;
-  const candidates = [
-    ...(Array.isArray(navigator.languages) ? navigator.languages : []),
-    navigator.language,
-  ].filter(Boolean);
-
-  for (const tag of candidates) {
-    const str = String(tag).trim();
-    // Use Intl.Locale when supported so scripts like zh-Hans-SG resolve "SG"
-    try {
-      if (typeof Intl !== 'undefined' && typeof Intl.Locale === 'function') {
-        const loc = new Intl.Locale(str);
-        const region = normalizeIsoCountry(loc.region);
-        if (region) return region;
-      }
-    } catch {
-      // fallback to regex parsing
-    }
-
-    const match = str.match(/^[a-z]{2,3}(?:-[A-Za-z]{4})?-([A-Za-z]{2})\b/);
-    if (match?.[1]) {
-      const region = normalizeIsoCountry(match[1]);
-      if (region) return region;
-    }
-  }
-  return null;
+function isAfricanIsoCountry(code?: string | null): boolean {
+  const norm = normalizeIsoCountry(code);
+  return Boolean(norm && AFRICAN_COUNTRIES_BY_CODE[norm]);
 }
 
 function readCachedIpRegion(): { countryCode: string; countryName: string | null } | null {
@@ -224,7 +230,7 @@ async function fetchExternalIpCountry(
       }
     }
   } catch {
-    // ignore network/ad-blocker error and keep browser timezone/locale fallback
+    // ignore network/ad-blocker error and leave unresolved unless Africa timezone matched
   }
 
   return null;
@@ -236,8 +242,9 @@ function getInitialBrowserRegion(): {
   source: RegionDetectionSource;
   hasCachedIp: boolean;
 } {
+  const tzCode = detectAfricanTimezoneCountry();
   const cached = readCachedIpRegion();
-  if (cached) {
+  if (cached && (isAfricanIsoCountry(cached.countryCode) || !tzCode)) {
     return {
       countryCode: cached.countryCode,
       countryName: cached.countryName,
@@ -246,22 +253,11 @@ function getInitialBrowserRegion(): {
     };
   }
 
-  const tzCode = detectFromTimezone();
   if (tzCode) {
     return {
       countryCode: tzCode,
       countryName: resolveCountryName(tzCode),
       source: 'timezone',
-      hasCachedIp: false,
-    };
-  }
-
-  const localeCode = detectFromBrowserLocale();
-  if (localeCode) {
-    return {
-      countryCode: localeCode,
-      countryName: resolveCountryName(localeCode),
-      source: 'browser_locale',
       hasCachedIp: false,
     };
   }
@@ -307,6 +303,14 @@ export function useUserRegion(): UserRegionState {
     void fetchExternalIpCountry(controller.signal)
       .then((ipResult) => {
         if (cancelled || !ipResult) return;
+        const tzFallback = detectAfricanTimezoneCountry();
+        // If visitor has an African browser timezone (e.g. Africa/Kampala) while IP geolocates outside Africa (VPN/proxy), preserve the African timezone suggestion.
+        if (tzFallback && !isAfricanIsoCountry(ipResult.countryCode)) {
+          setCountryCode(tzFallback);
+          setCountryName(resolveCountryName(tzFallback));
+          setSource('timezone');
+          return;
+        }
         writeCachedIpRegion(ipResult.countryCode, ipResult.countryName);
         setCountryCode(ipResult.countryCode);
         setCountryName(ipResult.countryName);

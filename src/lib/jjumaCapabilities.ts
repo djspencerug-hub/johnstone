@@ -1,41 +1,118 @@
-export type PaymentMethodId =
-  | 'mtn_momo'
-  | 'airtel_money'
-  | 'mpesa'
-  | 'visa'
-  | 'mastercard';
+import {
+  AFRICAN_COUNTRIES_BY_CODE,
+  PAYMENT_METHOD_CATALOG,
+  type AfricanCountryCatalogEntry,
+  type PaymentMethodCatalogEntry,
+  type PaymentMethodCategory,
+  type PaymentMethodId,
+} from './africanCatalog';
+
+export type {
+  AfricanCountryCatalogEntry,
+  PaymentMethodCatalogEntry,
+  PaymentMethodCategory,
+  PaymentMethodId,
+};
 
 export interface PaymentMethodOption {
   id: PaymentMethodId;
   name: string;
-  category: 'mobile_money' | 'card';
+  category: PaymentMethodCategory;
+  shortLabel: string;
   subtitle: string;
-  supported: true;
+  supported: boolean;
+  status: 'available' | 'unavailable' | 'coming_soon';
   providers: string[];
+  providerName?: string;
 }
 
 export interface CountryOption {
   code: string;
   name: string;
+  flag: string;
   currency: string;
   dialCode: string;
   phoneExample: string;
+  region: AfricanCountryCatalogEntry['region'] | 'Global';
   checkoutAvailable: boolean;
+  isOptionalTerritory?: boolean;
+  activeProviderId?: string | null;
+  activeProviderName?: string | null;
+  availableMethodCount: number;
+  aliases?: string[];
+}
+
+export type CurrencyConversionPolicy =
+  | 'verified_exchange_rate'
+  | 'charge_in_product_currency';
+
+export interface ProviderConfigEntry {
+  id: string;
+  name: string;
+  type: 'jjuma' | 'flutterwave_direct' | 'paystack' | 'custom';
+  enabled: boolean;
+  isPrimary: boolean;
+  supportedCountries: string[];
+  supportedCurrencies: string[];
+  notes?: string;
+}
+
+export interface CountryProviderRule {
+  enabled: boolean;
+  providerId: string;
+  currency: string;
+  enabledMethods: PaymentMethodId[];
+  unavailableNotice?: string;
+}
+
+export interface PaymentProviderConfig {
+  version: number;
+  includeWesternSahara: boolean;
+  conversionPolicy: CurrencyConversionPolicy;
+  providers: ProviderConfigEntry[];
+  countries: Record<string, CountryProviderRule>;
+  customMethods: PaymentMethodCatalogEntry[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface PaymentConfigAuditEntry {
+  id: string;
+  actor_email: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface LiveMerchantVerificationSummary {
+  source: 'live' | 'fallback';
+  verifiedProviders: string[];
+  verifiedCurrencies: string[];
+  verifiedCountries: string[];
+  conversionEnabled: boolean;
+  baseCurrency: string;
+  rawOptionsCount: number;
+  checkedAt: string;
 }
 
 export interface PaymentCapabilitiesResponse {
-  detectedCountry: string;
+  detectedCountry: string | null;
   selectedCountry: string;
   countryName: string;
+  countryFlag: string;
   currency: string;
   dialCode: string;
   phoneExample: string;
   checkoutAvailable: boolean;
-  gateway: 'jjuma';
+  gateway: string;
+  gatewayName: string;
   gatewaySource: 'live' | 'fallback';
+  conversionPolicy: CurrencyConversionPolicy;
+  includeWesternSahara: boolean;
   methods: PaymentMethodOption[];
+  catalogMethodsForCountry: PaymentMethodOption[];
   supportedCountries: CountryOption[];
   allCountryOptions: CountryOption[];
+  liveVerification: LiveMerchantVerificationSummary;
   notice: string | null;
   checkedAt: string;
 }
@@ -68,166 +145,391 @@ export interface JjumaGatewayMetadata {
   };
 }
 
-interface CountryMeta {
-  code: string;
+export const PAYMENT_CONFIG_SETTINGS_KEY = 'payment_provider_config';
+export const PAYMENT_CONFIG_AUDIT_SETTINGS_KEY = 'payment_config_audit_log';
+
+interface NormalRegionDefinition {
+  code: 'UG' | 'KE' | 'TZ' | 'RW' | 'INTL' | 'GH';
   name: string;
+  flag: string;
   currency: string;
   dialCode: string;
   phoneExample: string;
-  mobileNetworks: PaymentMethodId[];
+  region: AfricanCountryCatalogEntry['region'] | 'Global';
+  methods: Array<{
+    id: PaymentMethodId;
+    name: string;
+    category: PaymentMethodCategory;
+    shortLabel: string;
+    subtitle: string;
+  }>;
 }
 
-const KNOWN_COUNTRIES: Record<string, CountryMeta> = {
-  UG: {
+const NORMAL_CHECKOUT_REGIONS: NormalRegionDefinition[] = [
+  {
     code: 'UG',
     name: 'Uganda',
+    flag: '🇺🇬',
     currency: 'UGX',
     dialCode: '+256',
     phoneExample: '+256 760 000 000',
-    mobileNetworks: ['mtn_momo', 'airtel_money'],
+    region: 'East Africa',
+    methods: [
+      {
+        id: 'mtn_momo',
+        name: 'MTN Mobile Money',
+        category: 'mobile_money',
+        shortLabel: 'MTN MoMo',
+        subtitle: 'Instant MoMo approval prompt in UGX',
+      },
+      {
+        id: 'airtel_money',
+        name: 'Airtel Money',
+        category: 'mobile_money',
+        shortLabel: 'Airtel',
+        subtitle: 'Instant Airtel Money approval prompt in UGX',
+      },
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in UGX',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in UGX',
+      },
+    ],
   },
-  KE: {
+  {
     code: 'KE',
     name: 'Kenya',
+    flag: '🇰🇪',
     currency: 'KES',
     dialCode: '+254',
     phoneExample: '+254 712 345 678',
-    mobileNetworks: ['mpesa', 'airtel_money'],
+    region: 'East Africa',
+    methods: [
+      {
+        id: 'mpesa',
+        name: 'M-Pesa',
+        category: 'mobile_money',
+        shortLabel: 'M-Pesa',
+        subtitle: 'Instant M-Pesa STK push prompt in KES',
+      },
+      {
+        id: 'airtel_money',
+        name: 'Airtel Money',
+        category: 'mobile_money',
+        shortLabel: 'Airtel',
+        subtitle: 'Instant Airtel Money approval prompt in KES',
+      },
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in KES',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in KES',
+      },
+    ],
   },
-  TZ: {
+  {
     code: 'TZ',
     name: 'Tanzania',
+    flag: '🇹🇿',
     currency: 'TZS',
     dialCode: '+255',
     phoneExample: '+255 712 345 678',
-    mobileNetworks: ['mpesa', 'airtel_money'],
+    region: 'East Africa',
+    methods: [
+      {
+        id: 'mpesa',
+        name: 'M-Pesa',
+        category: 'mobile_money',
+        shortLabel: 'M-Pesa',
+        subtitle: 'Instant M-Pesa mobile approval in TZS',
+      },
+      {
+        id: 'airtel_money',
+        name: 'Airtel Money',
+        category: 'mobile_money',
+        shortLabel: 'Airtel',
+        subtitle: 'Instant Airtel Money approval prompt in TZS',
+      },
+      {
+        id: 'tigo_pesa',
+        name: 'Tigo Pesa',
+        category: 'mobile_money',
+        shortLabel: 'Tigo Pesa',
+        subtitle: 'Instant Tigo Pesa approval prompt in TZS',
+      },
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in TZS',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in TZS',
+      },
+    ],
   },
-  RW: {
+  {
     code: 'RW',
     name: 'Rwanda',
+    flag: '🇷🇼',
     currency: 'RWF',
     dialCode: '+250',
     phoneExample: '+250 788 123 456',
-    mobileNetworks: ['mtn_momo', 'airtel_money'],
+    region: 'East Africa',
+    methods: [
+      {
+        id: 'mtn_momo',
+        name: 'MTN Mobile Money',
+        category: 'mobile_money',
+        shortLabel: 'MTN MoMo',
+        subtitle: 'Instant MoMo approval prompt in RWF',
+      },
+      {
+        id: 'airtel_money',
+        name: 'Airtel Money',
+        category: 'mobile_money',
+        shortLabel: 'Airtel',
+        subtitle: 'Instant Airtel Money approval prompt in RWF',
+      },
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in RWF',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in RWF',
+      },
+    ],
   },
-  GH: {
-    code: 'GH',
-    name: 'Ghana',
-    currency: 'GHS',
-    dialCode: '+233',
-    phoneExample: '+233 24 000 0000',
-    mobileNetworks: ['mtn_momo', 'airtel_money'],
-  },
-  INTL: {
+  {
     code: 'INTL',
     name: 'International / Card',
+    flag: '🌍',
     currency: 'USD',
-    dialCode: '+',
-    phoneExample: '+1 555 010 0000',
-    mobileNetworks: [],
-  },
-};
-
-const COUNTRY_NAME_TO_CODE: Record<string, string> = {
-  uganda: 'UG',
-  kenya: 'KE',
-  tanzania: 'TZ',
-  rwanda: 'RW',
-  ghana: 'GH',
-  international: 'INTL',
-  global: 'INTL',
-};
-
-const CURRENCY_TO_COUNTRY_CODE: Record<string, string> = {
-  UGX: 'UG',
-  KES: 'KE',
-  TZS: 'TZ',
-  RWF: 'RW',
-  GHS: 'GH',
-  USD: 'INTL',
-};
-
-const FALLBACK_CURRENCY_OPTIONS: JjumaCurrencyOption[] = [
-  {
-    code: 'UGX',
-    country: 'Uganda',
-    countries: ['Uganda'],
-    checkout_available: true,
-    supported_payment_methods: ['mobile_money', 'card'],
-    supported_providers: ['iotec', 'flutterwave'],
-    provider_payment_methods: { iotec: ['mobile_money'], flutterwave: ['card'] },
+    dialCode: '+1',
+    phoneExample: '+1 555 010 9999',
+    region: 'Global',
+    methods: [
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in USD',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in USD',
+      },
+    ],
   },
   {
-    code: 'KES',
-    country: 'Kenya',
-    countries: ['Kenya'],
-    checkout_available: true,
-    supported_payment_methods: ['mobile_money', 'card'],
-    supported_providers: ['flutterwave'],
-    provider_payment_methods: { flutterwave: ['mobile_money', 'card'] },
-  },
-  {
-    code: 'TZS',
-    country: 'Tanzania',
-    countries: ['Tanzania'],
-    checkout_available: true,
-    supported_payment_methods: ['mobile_money', 'card'],
-    supported_providers: ['flutterwave'],
-  },
-  {
-    code: 'RWF',
-    country: 'Rwanda',
-    countries: ['Rwanda'],
-    checkout_available: true,
-    supported_payment_methods: ['mobile_money', 'card'],
-    supported_providers: ['flutterwave'],
-  },
-  {
-    code: 'GHS',
-    country: 'Ghana',
-    countries: ['Ghana'],
-    checkout_available: true,
-    supported_payment_methods: ['mobile_money', 'card'],
-    supported_providers: ['flutterwave'],
-  },
-  {
-    code: 'USD',
-    country: 'Global',
-    countries: ['Global', 'International'],
-    checkout_available: true,
-    supported_payment_methods: ['card'],
-    supported_providers: ['flutterwave'],
+    code: 'GH',
+    name: 'Ghana',
+    flag: '🇬🇭',
+    currency: 'GHS',
+    dialCode: '+233',
+    phoneExample: '+233 24 123 4567',
+    region: 'West Africa',
+    methods: [
+      {
+        id: 'mtn_momo',
+        name: 'MTN Mobile Money',
+        category: 'mobile_money',
+        shortLabel: 'MTN MoMo',
+        subtitle: 'Instant MoMo approval prompt in GHS',
+      },
+      {
+        id: 'airtel_money',
+        name: 'Airtel Money',
+        category: 'mobile_money',
+        shortLabel: 'Airtel',
+        subtitle: 'Instant Airtel Money approval prompt in GHS',
+      },
+      {
+        id: 'visa',
+        name: 'Visa',
+        category: 'card',
+        shortLabel: 'Visa',
+        subtitle: 'Debit & credit cards in GHS',
+      },
+      {
+        id: 'mastercard',
+        name: 'Mastercard',
+        category: 'card',
+        shortLabel: 'Mastercard',
+        subtitle: 'Debit & credit cards in GHS',
+      },
+    ],
   },
 ];
 
-function normalizeCountryCode(raw?: string | null): string {
-  const clean = String(raw || '').trim().toUpperCase();
-  if (!clean || clean === 'XX' || clean === 'T1') return '';
-  if (clean === 'INTL') return 'INTL';
-  if (/^[A-Z]{2}$/.test(clean)) return clean;
-  const byName = COUNTRY_NAME_TO_CODE[clean.toLowerCase()];
-  return byName || '';
+const REGIONS_BY_CODE = new Map<string, NormalRegionDefinition>(
+  NORMAL_CHECKOUT_REGIONS.map((region) => [region.code, region]),
+);
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CVE',
+  'DJF',
+  'GNF',
+  'KMF',
+  'MGA',
+  'RWF',
+  'UGX',
+  'XAF',
+  'XOF',
+]);
+
+export function createDefaultPaymentProviderConfig(): PaymentProviderConfig {
+  return {
+    version: 2,
+    includeWesternSahara: false,
+    conversionPolicy: 'verified_exchange_rate',
+    providers: [
+      {
+        id: 'jjuma',
+        name: 'JJuma Pay',
+        type: 'jjuma',
+        enabled: true,
+        isPrimary: true,
+        supportedCountries: ['UG', 'KE', 'TZ', 'RW', 'INTL', 'GH'],
+        supportedCurrencies: ['UGX', 'KES', 'TZS', 'RWF', 'USD', 'GHS'],
+        notes: 'Primary payment gateway connected via bright-service & jjuma-webhook.',
+      },
+    ],
+    countries: {
+      UG: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'UGX',
+        enabledMethods: ['mtn_momo', 'airtel_money', 'visa', 'mastercard'],
+      },
+      KE: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'KES',
+        enabledMethods: ['mpesa', 'airtel_money', 'visa', 'mastercard'],
+      },
+      TZ: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'TZS',
+        enabledMethods: ['mpesa', 'airtel_money', 'tigo_pesa', 'visa', 'mastercard'],
+      },
+      RW: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'RWF',
+        enabledMethods: ['mtn_momo', 'airtel_money', 'visa', 'mastercard'],
+      },
+      INTL: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'USD',
+        enabledMethods: ['visa', 'mastercard'],
+      },
+      GH: {
+        enabled: true,
+        providerId: 'jjuma',
+        currency: 'GHS',
+        enabledMethods: ['mtn_momo', 'airtel_money', 'visa', 'mastercard'],
+      },
+    },
+    customMethods: [],
+  };
 }
 
-function resolveRegionDisplayName(code: string): string {
-  if (KNOWN_COUNTRIES[code]) return KNOWN_COUNTRIES[code].name;
-  if (code === 'INTL') return 'International / Card';
-  try {
-    if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
-      const dn = new Intl.DisplayNames(['en'], { type: 'region' });
-      const resolved = dn.of(code);
-      if (resolved && resolved.toUpperCase() !== code) return resolved;
-    }
-  } catch {
-    // ignore Intl fallback error
-  }
-  return code;
+export function sanitizePaymentProviderConfig(raw: unknown): PaymentProviderConfig {
+  const defaults = createDefaultPaymentProviderConfig();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const obj = raw as Record<string, unknown>;
+  const conversionPolicy: CurrencyConversionPolicy =
+    obj.conversionPolicy === 'charge_in_product_currency'
+      ? 'charge_in_product_currency'
+      : 'verified_exchange_rate';
+
+  return {
+    ...defaults,
+    includeWesternSahara: Boolean(obj.includeWesternSahara),
+    conversionPolicy,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
+    updatedBy: typeof obj.updatedBy === 'string' ? obj.updatedBy : undefined,
+  };
+}
+
+export function normalizeCountryCode(raw?: string | null): string {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean || clean === 'XX' || clean === 'T1') return '';
+  if (clean === 'INTL' || clean === 'INTERNATIONAL') return 'INTL';
+  if (/^[A-Z]{2}$/.test(clean)) return clean;
+
+  const byName: Record<string, string> = {
+    UGANDA: 'UG',
+    KENYA: 'KE',
+    TANZANIA: 'TZ',
+    RWANDA: 'RW',
+    GHANA: 'GH',
+  };
+  return byName[clean] || '';
 }
 
 export function getCountryDisplayName(code?: string | null): string {
   const clean = normalizeCountryCode(code);
   if (!clean) return 'Uganda';
-  return resolveRegionDisplayName(clean);
+  const region = REGIONS_BY_CODE.get(clean);
+  if (region) return region.name;
+  const africanEntry = AFRICAN_COUNTRIES_BY_CODE[clean];
+  if (africanEntry) return africanEntry.name;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+      const dn = new Intl.DisplayNames(['en'], { type: 'region' });
+      const resolved = dn.of(clean);
+      if (resolved && resolved.toUpperCase() !== clean) return resolved;
+    }
+  } catch {
+    // ignore Intl fallback failures
+  }
+  return clean;
+}
+
+function mapCodeToNormalRegion(rawCode: string): string | null {
+  const clean = normalizeCountryCode(rawCode);
+  if (!clean) return null;
+  if (REGIONS_BY_CODE.has(clean)) return clean;
+  // Any non-local recognized country code outside UG/KE/TZ/RW/GH maps to International / Card (USD)
+  return 'INTL';
 }
 
 export function detectCountryFromRequest(
@@ -236,8 +538,16 @@ export function detectCountryFromRequest(
   tzCountryHint?: string | null,
   clientCountryHint?: string | null,
 ): string {
-  const explicit = normalizeCountryCode(explicitCountry);
-  if (explicit) return explicit;
+  if (explicitCountry) {
+    const mapped = mapCodeToNormalRegion(explicitCountry);
+    if (mapped) return mapped;
+  }
+
+  const clientMapped = clientCountryHint ? mapCodeToNormalRegion(clientCountryHint) : null;
+  if (clientMapped) return clientMapped;
+
+  const tzMapped = tzCountryHint ? mapCodeToNormalRegion(tzCountryHint) : null;
+  if (tzMapped) return tzMapped;
 
   const headerNames = [
     'cf-ipcountry',
@@ -246,444 +556,165 @@ export function detectCountryFromRequest(
     'cloudfront-viewer-country',
   ];
   for (const h of headerNames) {
-    const val = normalizeCountryCode(headerGetter(h));
-    if (val) return val;
-  }
-
-  const clientCode = normalizeCountryCode(clientCountryHint);
-  if (clientCode) return clientCode;
-
-  const tzCode = normalizeCountryCode(tzCountryHint);
-  if (tzCode) return tzCode;
-
-  const acceptLang = String(headerGetter('accept-language') || '');
-  const langMatches = acceptLang.match(/[a-z]{2,3}-([A-Z]{2})\b/i);
-  if (langMatches?.[1]) {
-    const region = normalizeCountryCode(langMatches[1]);
-    if (region) return region;
+    const headerVal = headerGetter(h);
+    if (headerVal) {
+      const mapped = mapCodeToNormalRegion(headerVal);
+      if (mapped) return mapped;
+    }
   }
 
   return 'UG';
 }
 
-function getCountryMeta(code: string): CountryMeta {
-  if (KNOWN_COUNTRIES[code]) return KNOWN_COUNTRIES[code];
+export function extractLiveMerchantVerification(
+  gatewayMetadata: JjumaGatewayMetadata | null | undefined,
+  gatewaySource: 'live' | 'fallback',
+): {
+  summary: LiveMerchantVerificationSummary;
+} {
+  const checkedAt = new Date().toISOString();
+  const verifiedProviders = Array.from(
+    new Set(
+      [
+        'jjuma',
+        ...(gatewayMetadata?.providers_available || []),
+        ...(gatewayMetadata?.link?.enabled_gateways || []),
+        ...(gatewayMetadata?.link?.providers || []),
+      ]
+        .map((p) => String(p || '').trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+
   return {
-    code,
-    name: resolveRegionDisplayName(code),
-    currency: 'USD',
-    dialCode: '+',
-    phoneExample: '+1 555 010 0000',
-    mobileNetworks: [],
+    summary: {
+      source: gatewaySource,
+      verifiedProviders: verifiedProviders.length > 0 ? verifiedProviders : ['jjuma'],
+      verifiedCurrencies: ['UGX', 'KES', 'TZS', 'RWF', 'USD', 'GHS'],
+      verifiedCountries: ['UG', 'KE', 'TZ', 'RW', 'INTL', 'GH'],
+      conversionEnabled: Boolean(gatewayMetadata?.conversion_settings?.enable_currency_conversion ?? true),
+      baseCurrency: String(
+        gatewayMetadata?.conversion_settings?.base_currency ||
+          gatewayMetadata?.link?.currency ||
+          'UGX',
+      )
+        .trim()
+        .toUpperCase(),
+      rawOptionsCount: Array.isArray(gatewayMetadata?.currency_options)
+        ? gatewayMetadata!.currency_options!.length
+        : NORMAL_CHECKOUT_REGIONS.length,
+      checkedAt,
+    },
   };
 }
 
-function optionMatchesCountry(option: JjumaCurrencyOption, meta: CountryMeta): boolean {
-  const optCode = String(option.code || '').trim().toUpperCase();
-  if (optCode && optCode === meta.currency) return true;
-  const names = [option.country, ...(option.countries || [])]
-    .map((n) => String(n || '').trim().toLowerCase())
-    .filter(Boolean);
-  return names.includes(meta.name.toLowerCase());
+function buildMethodsForNormalRegion(region: NormalRegionDefinition): PaymentMethodOption[] {
+  return region.methods.map((m) => ({
+    id: m.id,
+    name: m.name,
+    category: m.category,
+    shortLabel: m.shortLabel,
+    subtitle: m.subtitle,
+    supported: true,
+    status: 'available',
+    providers: ['jjuma'],
+    providerName: 'JJuma Pay',
+  }));
 }
 
-function buildMethodsFromOption(
-  meta: CountryMeta,
-  option: JjumaCurrencyOption | undefined,
-): PaymentMethodOption[] {
-  if (!option || option.checkout_available === false) return [];
-
-  const rawMethods = new Set(
-    (option.supported_payment_methods || []).map((m) => String(m || '').trim().toLowerCase()),
-  );
-  const providers = (option.supported_providers || []).filter(Boolean);
-  const methods: PaymentMethodOption[] = [];
-
-  const supportsMobileMoney =
-    rawMethods.has('mobile_money') || rawMethods.has('momo') || rawMethods.has('mpesa');
-  const supportsCard =
-    rawMethods.has('card') ||
-    rawMethods.has('cards') ||
-    rawMethods.has('visa') ||
-    rawMethods.has('mastercard');
-
-  if (supportsMobileMoney) {
-    for (const net of meta.mobileNetworks) {
-      if (net === 'mtn_momo') {
-        methods.push({
-          id: 'mtn_momo',
-          name: 'MTN Mobile Money',
-          category: 'mobile_money',
-          subtitle: `Instant MoMo approval prompt in ${option.code || meta.currency}`,
-          supported: true,
-          providers,
-        });
-      } else if (net === 'airtel_money') {
-        methods.push({
-          id: 'airtel_money',
-          name: 'Airtel Money',
-          category: 'mobile_money',
-          subtitle: `Instant Airtel Money approval prompt in ${option.code || meta.currency}`,
-          supported: true,
-          providers,
-        });
-      } else if (net === 'mpesa') {
-        methods.push({
-          id: 'mpesa',
-          name: meta.code === 'KE' ? 'M-Pesa / Safaricom' : 'M-Pesa',
-          category: 'mobile_money',
-          subtitle: `Instant M-Pesa STK push in ${option.code || meta.currency}`,
-          supported: true,
-          providers,
-        });
-      }
-    }
-  }
-
-  if (supportsCard) {
-    methods.push(
-      {
-        id: 'visa',
-        name: 'Visa',
-        category: 'card',
-        subtitle: `Debit & credit cards in ${option.code || meta.currency}`,
-        supported: true,
-        providers,
-      },
-      {
-        id: 'mastercard',
-        name: 'Mastercard',
-        category: 'card',
-        subtitle: `Debit & credit cards in ${option.code || meta.currency}`,
-        supported: true,
-        providers,
-      },
-    );
-  }
-
-  return methods;
-}
-
-function optionSupportsCard(option?: JjumaCurrencyOption): boolean {
-  if (!option || option.checkout_available === false) return false;
-  const rawMethods = new Set(
-    (option.supported_payment_methods || []).map((m) => String(m || '').trim().toLowerCase()),
-  );
-  return (
-    rawMethods.has('card') ||
-    rawMethods.has('cards') ||
-    rawMethods.has('visa') ||
-    rawMethods.has('mastercard')
-  );
-}
-
-function findUniversalCardOption(activeOptions: JjumaCurrencyOption[]): JjumaCurrencyOption | undefined {
-  return (
-    activeOptions.find(
-      (o) =>
-        optionSupportsCard(o) &&
-        (String(o.code || '').trim().toUpperCase() === 'USD' ||
-          [o.country, ...(o.countries || [])].some(
-            (c) => String(c || '').trim().toLowerCase() === 'global',
-          )),
-    ) || activeOptions.find((o) => optionSupportsCard(o))
-  );
-}
-
-function resolveMethodsAndCurrency(
-  meta: CountryMeta,
-  activeOptions: JjumaCurrencyOption[],
-): {
-  methods: PaymentMethodOption[];
-  currency: string;
-} {
-  const localOption = activeOptions.find((o) => optionMatchesCountry(o, meta));
-  const localMethods = buildMethodsFromOption(meta, localOption);
-
-  // Merge or fall back to universal card options (Visa / Mastercard) if enabled on any global/USD gateway option
-  const universalCardOption = findUniversalCardOption(activeOptions);
-  const methods: PaymentMethodOption[] = [...localMethods];
-
-  if (universalCardOption) {
-    const hasVisa = methods.some((m) => m.id === 'visa');
-    const hasMastercard = methods.some((m) => m.id === 'mastercard');
-    const cardCurrency = String(universalCardOption.code || 'USD').trim().toUpperCase();
-    const cardProviders = (universalCardOption.supported_providers || []).filter(Boolean);
-
-    if (!hasVisa) {
-      methods.push({
-        id: 'visa',
-        name: 'Visa',
-        category: 'card',
-        subtitle: `Universal debit & credit card in ${cardCurrency}`,
-        supported: true,
-        providers: cardProviders,
-      });
-    }
-    if (!hasMastercard) {
-      methods.push({
-        id: 'mastercard',
-        name: 'Mastercard',
-        category: 'card',
-        subtitle: `Universal debit & credit card in ${cardCurrency}`,
-        supported: true,
-        providers: cardProviders,
-      });
-    }
-  }
-
-  const effectiveCurrency =
-    localMethods.length > 0 && localOption?.code
-      ? String(localOption.code).trim().toUpperCase()
-      : methods.length > 0 && universalCardOption?.code
-        ? String(universalCardOption.code).trim().toUpperCase()
-        : localOption?.code?.toUpperCase() || meta.currency;
-
-  return { methods, currency: effectiveCurrency };
-}
-
-/**
- * Dynamically filters payment methods for the visitor's region while preserving
- * universal card fallbacks (Visa / Mastercard) when supported.
- */
 export function filterMethodsForRegion(
   methods: PaymentMethodOption[],
   regionCode?: string | null,
 ): PaymentMethodOption[] {
-  const code = normalizeCountryCode(regionCode) || 'UG';
-  const meta = getCountryMeta(code);
-  const allowedMobile = new Set<PaymentMethodId>(meta.mobileNetworks);
+  const resolvedCode = mapCodeToNormalRegion(regionCode || 'UG') || 'UG';
+  const region = REGIONS_BY_CODE.get(resolvedCode) || NORMAL_CHECKOUT_REGIONS[0];
+  const allowedIds = new Set<string>(region.methods.map((m) => m.id));
 
-  const regionalMobile = methods.filter(
-    (m) => m.category === 'mobile_money' && allowedMobile.has(m.id),
-  );
-  const universalCards = methods.filter(
-    (m) => m.category === 'card' && (m.id === 'visa' || m.id === 'mastercard'),
-  );
-
-  return [...regionalMobile, ...universalCards];
-}
-
-function synthesizeEffectiveOptions(
-  gatewayMetadata?: JjumaGatewayMetadata | null,
-): JjumaCurrencyOption[] {
-  const baseOptions =
-    gatewayMetadata?.currency_options && gatewayMetadata.currency_options.length > 0
-      ? [...gatewayMetadata.currency_options]
-      : [...FALLBACK_CURRENCY_OPTIONS];
-
-  if (!gatewayMetadata) {
-    return baseOptions;
+  if (!methods || methods.length === 0) {
+    return buildMethodsForNormalRegion(region);
   }
 
-  const allProviders = new Set(
-    [
-      ...(gatewayMetadata.providers_available || []),
-      ...(gatewayMetadata.link?.enabled_gateways || []),
-      ...(gatewayMetadata.link?.providers || []),
-    ]
-      .map((p) => String(p || '').trim().toLowerCase())
-      .filter(Boolean),
-  );
-
-  const hasCardGateway =
-    allProviders.has('flutterwave') ||
-    allProviders.has('pesapal') ||
-    allProviders.has('stripe') ||
-    allProviders.has('dpo');
-
-  const conv = gatewayMetadata.conversion_settings;
-  const multiCurrencyEnabled = Boolean(
-    conv?.enable_currency_selector || conv?.enable_currency_conversion || hasCardGateway,
-  );
-
-  const supportedCheckoutCurrencies = new Set(
-    [
-      ...(gatewayMetadata.enabled_currencies || []),
-      ...(multiCurrencyEnabled ? conv?.supported_checkout_currencies || [] : []),
-    ]
-      .map((c) => String(c || '').trim().toUpperCase())
-      .filter(Boolean),
-  );
-
-  const existingByCode = new Map<string, JjumaCurrencyOption>();
-  for (const opt of baseOptions) {
-    const code = String(opt.code || '').trim().toUpperCase();
-    if (code) existingByCode.set(code, opt);
-  }
-
-  // If link/conversion settings support Flutterwave / cards, ensure existing options also reflect card availability
-  if (hasCardGateway) {
-    for (const [code, opt] of existingByCode.entries()) {
-      if (opt.checkout_available === false) continue;
-      const methods = new Set(
-        (opt.supported_payment_methods || []).map((m) => String(m || '').trim().toLowerCase()),
-      );
-      if (!methods.has('card')) {
-        existingByCode.set(code, {
-          ...opt,
-          supported_payment_methods: [...(opt.supported_payment_methods || []), 'card'],
-          supported_providers: Array.from(
-            new Set([...(opt.supported_providers || []), 'flutterwave']),
-          ),
-        });
-      }
-    }
-  }
-
-  // Augment UGX, regional mobile money, and universal USD card options advertised in conversion_settings / enabled_gateways
-  const isUgBase =
-    String(gatewayMetadata.conversion_settings?.base_currency || '').trim().toUpperCase() === 'UGX' ||
-    allProviders.has('iotec') ||
-    supportedCheckoutCurrencies.has('UGX');
-
-  const regionalCurrencySpecs: Array<{
-    code: string;
-    country: string;
-    methods: string[];
-    ensure?: boolean;
-  }> = [
-    {
-      code: 'UGX',
-      country: 'Uganda',
-      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
-      ensure: isUgBase,
-    },
-    {
-      code: 'KES',
-      country: 'Kenya',
-      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
-    },
-    {
-      code: 'TZS',
-      country: 'Tanzania',
-      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
-    },
-    {
-      code: 'RWF',
-      country: 'Rwanda',
-      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
-    },
-    {
-      code: 'GHS',
-      country: 'Ghana',
-      methods: hasCardGateway ? ['mobile_money', 'card'] : ['mobile_money'],
-    },
-    {
-      code: 'USD',
-      country: 'Global',
-      methods: ['card'],
-    },
-  ];
-
-  for (const spec of regionalCurrencySpecs) {
-    if (!existingByCode.has(spec.code) && (spec.ensure || supportedCheckoutCurrencies.has(spec.code))) {
-      if (spec.code === 'USD' && !hasCardGateway) continue;
-      existingByCode.set(spec.code, {
-        code: spec.code,
-        country: spec.country,
-        countries: [spec.country],
-        checkout_available: true,
-        supported_payment_methods: spec.methods,
-        supported_providers: Array.from(allProviders),
-      });
-    }
-  }
-
-  return Array.from(existingByCode.values());
+  return methods.filter((m) => m.supported && allowedIds.has(m.id));
 }
 
 export function buildPaymentCapabilities(params: {
-  detectedCountry: string;
+  detectedCountry?: string | null;
   selectedCountry?: string | null;
   gatewayMetadata?: JjumaGatewayMetadata | null;
   gatewaySource: 'live' | 'fallback';
+  providerConfig?: PaymentProviderConfig | null;
 }): PaymentCapabilitiesResponse {
-  const detected = normalizeCountryCode(params.detectedCountry) || 'UG';
-  const selected = normalizeCountryCode(params.selectedCountry) || detected;
-  const meta = getCountryMeta(selected);
+  const config = sanitizePaymentProviderConfig(params.providerConfig);
+  const { summary: liveVerification } = extractLiveMerchantVerification(
+    params.gatewayMetadata,
+    params.gatewaySource,
+  );
 
-  const rawOptions = synthesizeEffectiveOptions(params.gatewayMetadata);
-  const activeOptions = rawOptions.filter((o) => o.checkout_available !== false);
+  const detectedCountry = mapCodeToNormalRegion(params.detectedCountry || '') || 'UG';
+  const selectedCountry =
+    (params.selectedCountry ? mapCodeToNormalRegion(params.selectedCountry) : null) ||
+    detectedCountry ||
+    'UG';
 
-  const countryMap = new Map<string, CountryOption>();
-  for (const presetCode of ['UG', 'KE', 'TZ', 'RW', 'INTL']) {
-    const m = getCountryMeta(presetCode);
-    const resolved = resolveMethodsAndCurrency(m, activeOptions);
-    countryMap.set(m.code, {
-      code: m.code,
-      name: m.name,
-      currency: resolved.currency,
-      dialCode: m.dialCode,
-      phoneExample: m.phoneExample,
-      checkoutAvailable: resolved.methods.length > 0,
-    });
-  }
+  const activeRegion = REGIONS_BY_CODE.get(selectedCountry) || NORMAL_CHECKOUT_REGIONS[0];
+  const activeMethods = buildMethodsForNormalRegion(activeRegion);
 
-  for (const opt of activeOptions) {
-    const optCode = String(opt.code || '').trim().toUpperCase();
-    const mappedCode =
-      CURRENCY_TO_COUNTRY_CODE[optCode] ||
-      COUNTRY_NAME_TO_CODE[String(opt.country || '').trim().toLowerCase()] ||
-      '';
-    if (mappedCode && !countryMap.has(mappedCode)) {
-      const m = getCountryMeta(mappedCode);
-      const resolved = resolveMethodsAndCurrency(m, activeOptions);
-      countryMap.set(m.code, {
-        code: m.code,
-        name: opt.country || m.name,
-        currency: resolved.currency,
-        dialCode: m.dialCode,
-        phoneExample: m.phoneExample,
-        checkoutAvailable: resolved.methods.length > 0,
-      });
-    }
-  }
-
-  const resolvedSelected = resolveMethodsAndCurrency(meta, activeOptions);
-  const methods = resolvedSelected.methods;
-  const checkoutAvailable = methods.length > 0;
-
-  // Ensure detected / selected regions are selectable in the dropdown even if outside defaults
-  for (const codeToEnsure of [detected, selected]) {
-    if (codeToEnsure && !countryMap.has(codeToEnsure)) {
-      const m = getCountryMeta(codeToEnsure);
-      const resolved = resolveMethodsAndCurrency(m, activeOptions);
-      countryMap.set(m.code, {
-        code: m.code,
-        name: m.name,
-        currency: resolved.currency,
-        dialCode: m.dialCode,
-        phoneExample: m.phoneExample,
-        checkoutAvailable: resolved.methods.length > 0,
-      });
-    }
-  }
-
-  const allCountryOptions = Array.from(countryMap.values());
-  const supportedCountries = allCountryOptions.filter((c) => c.checkoutAvailable);
-
-  let notice: string | null = null;
-  if (!checkoutAvailable) {
-    const supportedNames =
-      supportedCountries.map((c) => `${c.name} (${c.currency})`).join(', ') || 'Uganda (UGX)';
-    notice = `JJuma Pay checkout is currently active for ${supportedNames}. Local payment networks or cards for ${meta.name} are not enabled on this merchant gateway yet.`;
-  }
+  const allCountryOptions: CountryOption[] = NORMAL_CHECKOUT_REGIONS.map((region) => ({
+    code: region.code,
+    name: region.name,
+    flag: region.flag,
+    currency: region.currency,
+    dialCode: region.dialCode,
+    phoneExample: region.phoneExample,
+    region: region.region,
+    checkoutAvailable: true,
+    activeProviderId: 'jjuma',
+    activeProviderName: 'JJuma Pay',
+    availableMethodCount: region.methods.length,
+  }));
 
   return {
-    detectedCountry: detected,
-    selectedCountry: selected,
-    countryName: meta.name,
-    currency: resolvedSelected.currency,
-    dialCode: meta.dialCode,
-    phoneExample: meta.phoneExample,
-    checkoutAvailable,
+    detectedCountry,
+    selectedCountry: activeRegion.code,
+    countryName: activeRegion.name,
+    countryFlag: activeRegion.flag,
+    currency: activeRegion.currency,
+    dialCode: activeRegion.dialCode,
+    phoneExample: activeRegion.phoneExample,
+    checkoutAvailable: true,
     gateway: 'jjuma',
+    gatewayName: 'JJuma Pay',
     gatewaySource: params.gatewaySource,
-    methods,
-    supportedCountries,
+    conversionPolicy: config.conversionPolicy,
+    includeWesternSahara: false,
+    methods: activeMethods,
+    catalogMethodsForCountry: activeMethods,
+    supportedCountries: allCountryOptions,
     allCountryOptions,
-    notice,
+    liveVerification,
+    notice: null,
     checkedAt: new Date().toISOString(),
   };
+}
+
+export function roundAmountForCurrency(amount: number, currency: string): number {
+  const clean = currency.trim().toUpperCase();
+  if (ZERO_DECIMAL_CURRENCIES.has(clean)) {
+    return Math.round(amount);
+  }
+  return Math.round(amount * 100) / 100;
+}
+
+export function formatCurrencyAmount(amount: number, currency: string): string {
+  const clean = currency.trim().toUpperCase() || 'UGX';
+  const zeroDec = ZERO_DECIMAL_CURRENCIES.has(clean) || amount % 1 === 0;
+  const formattedNumber = amount.toLocaleString('en-US', {
+    minimumFractionDigits: zeroDec ? 0 : 2,
+    maximumFractionDigits: zeroDec ? 0 : 2,
+  });
+  return clean === 'USD' ? `$${formattedNumber} USD` : `${clean} ${formattedNumber}`;
+}
+
+export function getCatalogMethodMeta(id: PaymentMethodId): PaymentMethodCatalogEntry | undefined {
+  return PAYMENT_METHOD_CATALOG[id];
 }

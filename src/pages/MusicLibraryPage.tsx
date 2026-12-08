@@ -1,29 +1,44 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Disc3, ExternalLink } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { trackSearchQuery } from '../lib/analytics';
+import { normalizeSortMode, sortCatalogProducts, sortMegaBundles } from '../lib/popularity';
 import {
   isMusicLibraryProduct,
   matchesProductSearch,
-  parsePriceInfo,
   sanitizeHttpUrl,
 } from '../lib/supabase';
 import { Breadcrumb, type BreadcrumbItem } from '../components/Breadcrumb';
+import { MegaBundleCard } from '../components/MegaBundleCard';
 import { ProductCard } from '../components/ProductCard';
 import {
   CatalogFilterBar,
   type FilterOption,
   type SortOption,
 } from '../components/CatalogFilterBar';
-import type { Product, SectionSlug } from '../types/store';
+import type { MegaBundlePublic, Product, SectionSlug } from '../types/store';
 
 interface MusicLibraryPageProps {
   onNavigate: (route: SectionSlug, query?: string) => void;
   onOrder: (product: Product) => void;
+  onOrderBundle?: (bundle: MegaBundlePublic) => void;
 }
 
-export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps) {
-  const { products, settings, loading, error, searchQuery, setSearchQuery, refreshStore } =
-    useStore();
+export function MusicLibraryPage({
+  onNavigate,
+  onOrder,
+  onOrderBundle,
+}: MusicLibraryPageProps) {
+  const {
+    products,
+    megaBundles,
+    settings,
+    loading,
+    error,
+    searchQuery,
+    setSearchQuery,
+    refreshStore,
+  } = useStore();
   const [search, setSearch] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>(() => {
     if (typeof window !== 'undefined') {
@@ -31,7 +46,16 @@ export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps)
     }
     return 'All';
   });
-  const [sortBy, setSortBy] = useState<SortOption>('featured');
+  const [sortBy, setSortBy] = useState<SortOption>(() =>
+    normalizeSortMode(settings.default_sort_mode),
+  );
+  const userChangedSortRef = useRef(false);
+
+  useEffect(() => {
+    if (!userChangedSortRef.current) {
+      setSortBy(normalizeSortMode(settings.default_sort_mode));
+    }
+  }, [settings.default_sort_mode]);
 
   const libraryProducts = useMemo(
     () => products.filter((p) => p.published && isMusicLibraryProduct(p)),
@@ -103,25 +127,33 @@ export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps)
       return matchesGenre && matchesLocal && matchesGlobal;
     });
 
-    if (sortBy === 'az') {
-      return [...list].sort((a, b) => a.name.localeCompare(b.name));
-    }
-    if (sortBy === 'price-asc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? Number.MAX_SAFE_INTEGER;
-        return pa - pb;
-      });
-    }
-    if (sortBy === 'price-desc') {
-      return [...list].sort((a, b) => {
-        const pa = parsePriceInfo(a.price, a.usd_price).amount ?? -1;
-        const pb = parsePriceInfo(b.price, b.usd_price).amount ?? -1;
-        return pb - pa;
-      });
-    }
-    return list;
+    return sortCatalogProducts(list, sortBy);
   }, [libraryProducts, search, searchQuery, selectedGenre, sortBy]);
+
+  const filteredBundles = useMemo(() => {
+    if (selectedGenre !== 'All') return [];
+    const q = search.trim().toLowerCase();
+    const gq = searchQuery.trim().toLowerCase();
+    const list = megaBundles.filter((b) => {
+      if (!b.is_active || !b.show_on_storefront || b.price_ugx <= 0 || b.link_count <= 0) {
+        return false;
+      }
+      const haystack = `${b.name} ${b.description} mega bundle`.toLowerCase();
+      const matchesLocal = !q || haystack.includes(q);
+      const matchesGlobal = !gq || haystack.includes(gq);
+      return matchesLocal && matchesGlobal;
+    });
+    return sortMegaBundles(list, sortBy);
+  }, [megaBundles, search, searchQuery, selectedGenre, sortBy]);
+
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      trackSearchQuery(trimmed, filtered.length + filteredBundles.length, '/music-library');
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [search, filtered.length, filteredBundles.length]);
 
   const previewUrl = sanitizeHttpUrl(settings.preview_link);
   const showPreview = settings.preview_enabled && Boolean(previewUrl);
@@ -164,14 +196,17 @@ export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps)
           searchPlaceholder="Search music packs, genres, or collections..."
           searchAriaLabel="Search music library"
           sortBy={sortBy}
-          onSortChange={setSortBy}
+          onSortChange={(nextSort) => {
+            userChangedSortRef.current = true;
+            setSortBy(nextSort);
+          }}
           filters={genreFilters}
           activeFilter={selectedGenre}
           onFilterChange={handleGenreChange}
           filterGroupLabel="Filter music library by genre"
-          totalVisible={filtered.length}
-          itemNounSingular="pack"
-          itemNounPlural="packs"
+          totalVisible={filtered.length + filteredBundles.length}
+          itemNounSingular="item"
+          itemNounPlural="items"
         />
 
         {searchQuery.trim() && (
@@ -231,16 +266,63 @@ export function MusicLibraryPage({ onNavigate, onOrder }: MusicLibraryPageProps)
             />
           ))}
         </div>
-      ) : filtered.length > 0 ? (
-        <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((product, index) => (
-            <ProductCard
-              key={product.id}
-              product={product}
-              onOrder={onOrder}
-              index={index}
-            />
-          ))}
+      ) : filtered.length > 0 || filteredBundles.length > 0 ? (
+        <div className="mt-8 space-y-10">
+          {filteredBundles.length > 0 && onOrderBundle && (
+            <div>
+              <div className="mb-4 flex items-baseline justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-zinc-100">Mega Bundles</h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Multi-folder DJ bundles — pay once to unlock every included Google Drive folder.
+                  </p>
+                </div>
+                <span className="font-mono-tabular text-xs text-zinc-400">
+                  {filteredBundles.length} {filteredBundles.length === 1 ? 'bundle' : 'bundles'}
+                </span>
+              </div>
+              <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredBundles.map((bundle, index) => (
+                  <MegaBundleCard
+                    key={bundle.id}
+                    bundle={bundle}
+                    onOrder={onOrderBundle}
+                    index={index}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {filtered.length > 0 && (
+            <div>
+              {filteredBundles.length > 0 && (
+                <div className="mb-4 flex items-baseline justify-between gap-4 border-t border-[#232734] pt-8">
+                  <div>
+                    <h2 className="font-display text-xl font-bold text-zinc-100">
+                      Individual Music Packs
+                    </h2>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      Pick a specific genre pack or curated DJ collection.
+                    </p>
+                  </div>
+                  <span className="font-mono-tabular text-xs text-zinc-400">
+                    {filtered.length} {filtered.length === 1 ? 'pack' : 'packs'}
+                  </span>
+                </div>
+              )}
+              <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {filtered.map((product, index) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    onOrder={onOrder}
+                    index={index}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="mt-8 rounded-xl border border-dashed border-[#2A2F3F] bg-[#111217] p-12 text-center">

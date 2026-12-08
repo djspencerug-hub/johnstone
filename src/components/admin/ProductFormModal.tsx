@@ -1,12 +1,16 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   FileArchive,
   Film,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Music,
+  Plus,
   Trash2,
   Upload,
   X,
@@ -18,8 +22,9 @@ import {
   parsePriceInfo,
   slugify,
 } from '../../lib/supabase';
+import { validateGoogleDriveUrl } from '../../lib/megaBundles';
 import { parseYouTubeUrl } from '../../lib/youtube';
-import type { Product } from '../../types/store';
+import type { DeliveryLinkItem, Product } from '../../types/store';
 
 export type AdminCategoryTab = 'drops' | 'library' | 'software';
 
@@ -103,6 +108,9 @@ export function ProductFormModal({
   const [audioUrl, setAudioUrl] = useState(existingProduct?.audio_url || '');
   const [downloadPath, setDownloadPath] = useState(existingProduct?.download_path || '');
   const [driveLink, setDriveLink] = useState(existingProduct?.drive || '');
+  const [extraDeliveryLinks, setExtraDeliveryLinks] = useState<DeliveryLinkItem[]>(
+    Array.isArray(existingProduct?.delivery_links) ? existingProduct.delivery_links : [],
+  );
   const [orderLink, setOrderLink] = useState(existingProduct?.order_link || '');
   const [deliveryInstructions, setDeliveryInstructions] = useState(
     existingProduct?.delivery_instructions || '',
@@ -274,6 +282,29 @@ export function ProductFormModal({
       return;
     }
 
+    const cleanedExtraLinks: DeliveryLinkItem[] = [];
+    for (let idx = 0; idx < extraDeliveryLinks.length; idx += 1) {
+      const row = extraDeliveryLinks[idx];
+      const linkName = row.name.trim();
+      const rawUrl = row.url.trim();
+      if (!linkName && !rawUrl) continue;
+      if (!linkName) {
+        setError(`Additional Google Drive link #${idx + 1} requires a Link Name.`);
+        return;
+      }
+      const urlCheck = validateGoogleDriveUrl(rawUrl);
+      if (!urlCheck.valid) {
+        setError(`Additional link "${linkName}": ${urlCheck.error}`);
+        return;
+      }
+      cleanedExtraLinks.push({
+        id: row.id || `pack-link-${idx + 1}`,
+        name: linkName,
+        url: urlCheck.normalizedUrl,
+        sort_order: cleanedExtraLinks.length,
+      });
+    }
+
     const numericPrice = priceValue.trim() ? Number(priceValue.replace(/[^0-9.]/g, '')) : 0;
     const formattedPrice =
       numericPrice > 0
@@ -291,6 +322,7 @@ export function ProductFormModal({
       youtube_demo_url: parsedYoutubeDemo.canonicalUrl || '',
       description: description.trim(),
       drive: driveLink.trim(),
+      delivery_links: cleanedExtraLinks,
       order_link: orderLink.trim(),
       audio_url: audioUrl.trim(),
       published,
@@ -679,6 +711,120 @@ export function ProductFormModal({
                 className="mt-1.5 w-full rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
               />
             </div>
+          </div>
+
+          {/* Optional Named Google Drive Links for individual multi-link packs */}
+          <div className="space-y-3 rounded-xl border border-[#232734] bg-[#0C0D12] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                  <Link2 className="h-3.5 w-3.5 text-blue-400" />
+                  <span>Named Google Drive Delivery Links (optional)</span>
+                </p>
+                <p className="mt-0.5 text-[11px] text-zinc-500">
+                  Add custom Link Names and Google Drive URLs to display Download &amp; Copy Link
+                  buttons after payment.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setExtraDeliveryLinks((prev) => [
+                    ...prev,
+                    {
+                      id: `pack-link-${Date.now()}-${prev.length + 1}`,
+                      name: '',
+                      url: '',
+                      sort_order: prev.length,
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-600/15 px-3 py-1.5 text-xs font-semibold text-blue-300 hover:bg-blue-600/25 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add Named Link</span>
+              </button>
+            </div>
+
+            {extraDeliveryLinks.length > 0 && (
+              <div className="space-y-2.5">
+                {extraDeliveryLinks.map((row, idx) => (
+                  <div
+                    key={row.id || idx}
+                    className="grid gap-2.5 rounded-lg border border-[#232734] bg-[#111217] p-3 sm:grid-cols-[1fr_1.4fr_auto]"
+                  >
+                    <input
+                      type="text"
+                      value={row.name}
+                      onChange={(e) =>
+                        setExtraDeliveryLinks((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Link Name (e.g. Bonus Edits Folder)"
+                      className="rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                    />
+                    <input
+                      type="url"
+                      value={row.url}
+                      onChange={(e) =>
+                        setExtraDeliveryLinks((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, url: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="https://drive.google.com/..."
+                      className="rounded-lg border border-[#2A2F3F] bg-[#0B0C10] px-3 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() =>
+                          setExtraDeliveryLinks((prev) => {
+                            if (idx === 0) return prev;
+                            const next = [...prev];
+                            const [item] = next.splice(idx, 1);
+                            next.splice(idx - 1, 0, item);
+                            return next;
+                          })
+                        }
+                        aria-label={`Move link ${idx + 1} up`}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#2A2F3F] text-zinc-300 disabled:opacity-35 cursor-pointer"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === extraDeliveryLinks.length - 1}
+                        onClick={() =>
+                          setExtraDeliveryLinks((prev) => {
+                            if (idx >= prev.length - 1) return prev;
+                            const next = [...prev];
+                            const [item] = next.splice(idx, 1);
+                            next.splice(idx + 1, 0, item);
+                            return next;
+                          })
+                        }
+                        aria-label={`Move link ${idx + 1} down`}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#2A2F3F] text-zinc-300 disabled:opacity-35 cursor-pointer"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExtraDeliveryLinks((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Remove link ${idx + 1}`}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded border border-rose-500/30 text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div>

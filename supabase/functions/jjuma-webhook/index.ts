@@ -299,6 +299,55 @@ Deno.serve(async (req) => {
     diagnostic_info: `Order ${order.id} updated to ${nextStatus}`,
   });
 
+  if (nextStatus === 'paid') {
+    try {
+      const itemType =
+        String(order.item_type || '').trim() === 'mega_bundle' || Boolean(order.bundle_id)
+          ? 'mega_bundle'
+          : 'product';
+      const entitlementRes = await supabase
+        .from('purchase_entitlements')
+        .upsert(
+          {
+            order_id: order.id,
+            item_type: itemType,
+            pack_id: itemType === 'product' ? order.pack_id || null : null,
+            bundle_id: itemType === 'mega_bundle' ? order.bundle_id || null : null,
+            customer_email: String(order.customer_email || webhookEmail || '').trim() || 'customer@onespencer.com.de',
+            granted_at: new Date().toISOString(),
+          },
+          { onConflict: 'order_id' },
+        );
+      if (entitlementRes.error && !/purchase_entitlements|PGRST205|42P01/i.test(entitlementRes.error.message || '')) {
+        console.warn('jjuma-webhook purchase_entitlements upsert warning:', entitlementRes.error.message);
+      }
+      await supabase
+        .from('analytics_events')
+        .upsert(
+          {
+            event_id: `payment_confirmed:${order.id}`,
+            session_id: `order_${String(order.id).slice(0, 36)}`,
+            visitor_id: `cust_${String(order.id).slice(0, 36)}`,
+            event_type: 'payment_confirmed',
+            item_type: itemType,
+            item_id: itemType === 'mega_bundle' ? order.bundle_id || null : order.pack_id || null,
+            item_name: String(order.product_name || order.pack_name || (itemType === 'mega_bundle' ? 'Custom Mega Bundle' : 'Digital Product')),
+            category: itemType === 'mega_bundle' ? 'Mega Bundle' : null,
+            page_path: '/checkout',
+            amount: Number.isFinite(Number(order.amount || amount)) ? Number(order.amount || amount) : null,
+            currency: String(order.currency || currency || 'UGX').trim().toUpperCase().slice(0, 10),
+            metadata: {
+              order_reference: order.order_reference ? String(order.order_reference) : undefined,
+            },
+            created_at: new Date().toISOString(),
+          },
+          { onConflict: 'event_id', ignoreDuplicates: true },
+        );
+    } catch {
+      // keep webhook resilient if migration has not run yet
+    }
+  }
+
   if (nextStatus === 'paid' && (WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID || WHATSAPP_WEBHOOK_URL.startsWith('https://'))) {
     try {
       const { data: alreadyNotified } = await supabase
@@ -318,10 +367,11 @@ Deno.serve(async (req) => {
           recipient = String(waRow?.value || '256760831353').replace(/[^0-9]/g, '');
         }
         const ref = String(order.order_reference || txId || order.id);
+        const orderTitle = String(order.product_name || order.pack_name || 'Digital Pack');
         const msg = [
           '*One Music Store — Payment Confirmed*',
           `Order Ref: ${ref}`,
-          `Product: ${String(order.product_name || 'Digital Pack')}`,
+          `Product: ${orderTitle}`,
           `Amount: ${currency} ${Number(order.amount || amount).toLocaleString('en-US')}`,
           `Customer: ${String(order.customer_name || 'Customer')}`,
           order.customer_email ? `Email: ${String(order.customer_email)}` : '',
