@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   LogOut,
+  Mail,
   MessageCircle,
   Mic2,
   Monitor,
@@ -44,6 +45,7 @@ import {
 } from '../components/admin/ProductFormModal';
 import { MegaBundleManager } from '../components/admin/MegaBundleManager';
 import { AnalyticsDashboard } from '../components/admin/AnalyticsDashboard';
+import { buildGmailComposeUrl } from '../lib/adminEmail';
 import { parseYouTubeUrl } from '../lib/youtube';
 import type { PaymentEvent, PaymentOrder, Product, StoreSortMode } from '../types/store';
 
@@ -110,6 +112,8 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
     serviceRoleConfigured: boolean;
     jjumaWebhookSecretConfigured: boolean;
     supabaseUrlConfigured: boolean;
+    emailServiceConfigured?: boolean;
+    emailProvider?: string;
   } | null>(null);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
@@ -1260,74 +1264,104 @@ export function AdminPage({ onBackToStore }: AdminPageProps) {
                       <th className="px-4 py-3">Amount</th>
                       <th className="px-4 py-3">Payment</th>
                       <th className="px-4 py-3">Delivery</th>
-                      <th className="px-4 py-3 text-right">Action</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1D202C]">
-                    {orders.map((order) => (
-                      <tr key={order.id}>
-                        <td className="px-4 py-3 font-mono-tabular text-zinc-200">
-                          {order.order_reference || order.id.slice(0, 8)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="text-zinc-100">{order.customer_name || 'Customer'}</div>
-                          <div className="text-zinc-500">{order.customer_email}</div>
-                        </td>
-                        <td className="px-4 py-3 text-zinc-200">{order.product_name || '—'}</td>
-                        <td className="px-4 py-3 font-mono-tabular text-zinc-200">
-                          {order.currency || 'UGX'} {Number(order.amount || 0).toLocaleString('en-US')}
-                        </td>
-                        <td className="px-4 py-3 font-semibold uppercase">
-                          <span
-                            className={
-                              order.status === 'paid'
-                                ? 'text-emerald-400'
-                                : order.status === 'pending'
-                                  ? 'text-amber-400'
-                                  : 'text-rose-400'
-                            }
-                          >
-                            {order.status}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-zinc-400">
-                          {order.delivery_status || 'pending'}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <div className="inline-flex items-center justify-end gap-2">
-                            {order.customer_phone && (
-                              <a
-                                href={buildWhatsAppUrl(
-                                  order.customer_phone,
-                                  `Hello ${order.customer_name || 'DJ'}, this is One Music Store confirming your order ${order.order_reference || order.id.slice(0, 8)} for "${order.product_name || 'Digital Pack'}" (${order.currency || 'UGX'} ${Number(order.amount || 0).toLocaleString('en-US')}) — Status: ${String(order.status || '').toUpperCase()}.`,
-                                )}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                              >
-                                <MessageCircle className="h-3 w-3" />
-                                <span>WhatsApp</span>
-                              </a>
-                            )}
-                            {order.status === 'paid' && (
-                              <button
-                                type="button"
-                                disabled={retryingOrderId === order.id}
-                                onClick={() => handleRetryDelivery(order)}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A2F3F] bg-[#171922] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60"
-                              >
-                                {retryingOrderId === order.id ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <Send className="h-3 w-3" />
-                                )}
-                                <span>Get Download Link</span>
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                    {orders.map((order) => {
+                      const gmailComposeUrl = buildGmailComposeUrl(order);
+                      return (
+                        <tr key={order.id}>
+                          <td className="px-4 py-3 font-mono-tabular text-zinc-200">
+                            {order.order_reference || order.id.slice(0, 8)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="text-zinc-100">{order.customer_name || 'Customer'}</div>
+                            <div className="text-zinc-500">{order.customer_email}</div>
+                          </td>
+                          <td className="px-4 py-3 text-zinc-200">{order.product_name || '—'}</td>
+                          <td className="px-4 py-3 font-mono-tabular text-zinc-200">
+                            {order.currency || 'UGX'} {Number(order.amount || 0).toLocaleString('en-US')}
+                          </td>
+                          <td className="px-4 py-3 font-semibold uppercase">
+                            <span
+                              className={
+                                order.status === 'paid'
+                                  ? 'text-emerald-400'
+                                  : order.status === 'pending'
+                                    ? 'text-amber-400'
+                                    : 'text-rose-400'
+                              }
+                            >
+                              {order.status}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-zinc-400">
+                            {order.delivery_status || 'pending'}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              {order.customer_phone && (
+                                <a
+                                  href={buildWhatsAppUrl(
+                                    order.customer_phone,
+                                    `Hello ${order.customer_name || 'DJ'}, this is One Music Store confirming your order ${order.order_reference || order.id.slice(0, 8)} for "${order.product_name || 'Digital Pack'}" (${order.currency || 'UGX'} ${Number(order.amount || 0).toLocaleString('en-US')}) — Status: ${String(order.status || '').toUpperCase()}.`,
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 sm:px-3"
+                                >
+                                  <MessageCircle className="h-3 w-3 shrink-0" />
+                                  <span>WhatsApp</span>
+                                </a>
+                              )}
+                              {gmailComposeUrl ? (
+                                <a
+                                  href={gmailComposeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`Open Gmail to email ${order.customer_email}`}
+                                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-500/25 sm:px-3"
+                                >
+                                  <Mail className="h-3 w-3 shrink-0" />
+                                  <span>Email</span>
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActionBanner({
+                                      type: 'error',
+                                      text: `No valid customer email address is recorded on order ${order.order_reference || order.id.slice(0, 8)}.`,
+                                    })
+                                  }
+                                  title="No customer email recorded on this order"
+                                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-500/25 bg-blue-500/5 px-2.5 py-1.5 text-xs font-medium text-blue-300/60 hover:bg-blue-500/10 sm:px-3 cursor-pointer"
+                                >
+                                  <Mail className="h-3 w-3 shrink-0" />
+                                  <span>Email</span>
+                                </button>
+                              )}
+                              {order.status === 'paid' && (
+                                <button
+                                  type="button"
+                                  disabled={retryingOrderId === order.id}
+                                  onClick={() => handleRetryDelivery(order)}
+                                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2A2F3F] bg-[#171922] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60 sm:px-3 cursor-pointer"
+                                >
+                                  {retryingOrderId === order.id ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Send className="h-3 w-3" />
+                                  )}
+                                  <span>Get Download Link</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

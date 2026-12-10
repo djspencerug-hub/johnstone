@@ -12,6 +12,11 @@ import {
 } from './src/lib/jjumaCapabilities.ts';
 import { parseYouTubeUrl, sanitizeYouTubeDemoUrl } from './src/lib/youtube.ts';
 import {
+  buildMegaBundleLegacyColumnValue,
+  buildMegaBundleLinkLegacyColumnValue,
+  extractMissingColumnFromError,
+  extractNullColumnFromError,
+  isMissingMegaBundleTableError,
   normalizeMegaBundleAdmin,
   normalizeMegaBundlePublic,
   parseProductDeliveryLinks,
@@ -29,6 +34,13 @@ import {
   validateAndSanitizeAnalyticsBatch,
 } from './src/lib/analyticsServer.ts';
 import { VALID_SORT_MODES } from './src/lib/popularity.ts';
+import {
+  buildEmailAuditDiagnosticInfo,
+  isValidSenderAddress,
+  normalizeCustomerEmail,
+  sendEmailViaResend,
+  validateOrderEmailPayload,
+} from './src/lib/adminEmail.ts';
 import type { DeliveryLinkItem } from './src/types/store.ts';
 
 dotenv.config();
@@ -131,6 +143,10 @@ const WHATSAPP_ACCESS_TOKEN = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
 const WHATSAPP_PHONE_NUMBER_ID = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
 const WHATSAPP_NOTIFY_TO = (process.env.WHATSAPP_NOTIFY_TO || '').trim();
 const WHATSAPP_WEBHOOK_URL = (process.env.WHATSAPP_WEBHOOK_URL || '').trim();
+
+const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim();
+const EMAIL_FROM = (process.env.EMAIL_FROM || '').trim();
+const EMAIL_REPLY_TO = (process.env.EMAIL_REPLY_TO || '').trim();
 
 const WEBHOOK_MAX_AGE_MS = 5 * 60 * 1000;
 
@@ -582,12 +598,7 @@ function sanitizeDeliveryUrl(raw?: string | null): string {
 }
 
 function isMissingMegaBundleSchemaError(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  return (
-    err.code === 'PGRST205' ||
-    err.code === '42P01' ||
-    /mega_bundles|mega_bundle_links|purchase_entitlements|does not exist|schema cache/i.test(err.message || '')
-  );
+  return isMissingMegaBundleTableError(err);
 }
 
 function sanitizeOptionalProductDeliveryLinks(raw: unknown): {
@@ -2394,21 +2405,48 @@ async function startServer() {
     }
 
     const data = validation.sanitized;
-    const { data: createdBundle, error: bundleErr } = await db
-      .from('mega_bundles')
-      .insert({
-        name: data.name,
-        description: data.description,
-        price_ugx: data.price_ugx,
-        cover_url: data.cover_url,
-        link_count: data.links.length,
-        is_active: data.is_active,
-        show_on_storefront: data.show_on_storefront,
-        sort_order: data.sort_order,
-        updated_at: new Date().toISOString(),
-      })
-      .select('*')
-      .single();
+    const insertPayload: Record<string, unknown> = {
+      name: data.name,
+      description: data.description,
+      price_ugx: data.price_ugx,
+      cover_url: data.cover_url,
+      link_count: data.links.length,
+      is_active: data.is_active,
+      show_on_storefront: data.show_on_storefront,
+      sort_order: data.sort_order,
+      updated_at: new Date().toISOString(),
+    };
+
+    let createdBundle: Record<string, unknown> | null = null;
+    let bundleErr: { code?: string; message?: string } | null = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const resInsert = await db
+        .from('mega_bundles')
+        .insert(insertPayload)
+        .select('*')
+        .single();
+      if (!resInsert.error && resInsert.data) {
+        createdBundle = resInsert.data as Record<string, unknown>;
+        bundleErr = null;
+        break;
+      }
+      bundleErr = resInsert.error;
+      const nullCol = extractNullColumnFromError(bundleErr);
+      if (nullCol && !(nullCol in insertPayload)) {
+        insertPayload[nullCol] = buildMegaBundleLegacyColumnValue(nullCol, data, req.admin?.userId);
+        continue;
+      }
+      const missingCol = extractMissingColumnFromError(bundleErr);
+      if (
+        missingCol &&
+        missingCol in insertPayload &&
+        !['name', 'price_ugx'].includes(missingCol)
+      ) {
+        delete insertPayload[missingCol];
+        continue;
+      }
+      break;
+    }
 
     if (bundleErr || !createdBundle) {
       if (isMissingMegaBundleSchemaError(bundleErr)) {
@@ -2419,23 +2457,68 @@ async function startServer() {
         });
         return;
       }
+      if (
+        bundleErr?.code === '42501' ||
+        /row-level security|permission denied/i.test(bundleErr?.message || '')
+      ) {
+        res.status(403).json({
+          error:
+            'Database permission error saving Mega Bundle. Confirm SUPABASE_SERVICE_ROLE_KEY is set or your account is an active admin in public.admin_users.',
+        });
+        return;
+      }
       res.status(400).json({ error: bundleErr?.message || 'Unable to create Mega Bundle.' });
       return;
     }
 
-    const bundleId = String((createdBundle as Record<string, unknown>).id);
-    const { data: insertedLinks, error: linksErr } = await db
-      .from('mega_bundle_links')
-      .insert(
-        data.links.map((link, idx) => ({
-          bundle_id: bundleId,
-          link_name: link.link_name,
-          drive_url: link.drive_url,
-          sort_order: idx,
-        })),
-      )
-      .select('*')
-      .order('sort_order', { ascending: true });
+    const bundleId = String(createdBundle.id);
+    const linkPayloads: Array<Record<string, unknown>> = data.links.map((link, idx) => ({
+      bundle_id: bundleId,
+      link_name: link.link_name,
+      drive_url: link.drive_url,
+      sort_order: idx,
+    }));
+
+    let insertedLinks: Array<Record<string, unknown>> | null = null;
+    let linksErr: { code?: string; message?: string } | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const resLinks = await db
+        .from('mega_bundle_links')
+        .insert(linkPayloads)
+        .select('*')
+        .order('sort_order', { ascending: true });
+      if (!resLinks.error) {
+        insertedLinks = (resLinks.data || []) as Array<Record<string, unknown>>;
+        linksErr = null;
+        break;
+      }
+      linksErr = resLinks.error;
+      const nullCol = extractNullColumnFromError(linksErr);
+      if (nullCol && linkPayloads[0] && !(nullCol in linkPayloads[0])) {
+        linkPayloads.forEach((row, idx) => {
+          row[nullCol] = buildMegaBundleLinkLegacyColumnValue(
+            nullCol,
+            data.links[idx],
+            bundleId,
+            idx,
+          );
+        });
+        continue;
+      }
+      const missingLinkCol = extractMissingColumnFromError(linksErr);
+      if (
+        missingLinkCol &&
+        linkPayloads[0] &&
+        missingLinkCol in linkPayloads[0] &&
+        !['bundle_id', 'link_name', 'drive_url'].includes(missingLinkCol)
+      ) {
+        linkPayloads.forEach((row) => {
+          delete row[missingLinkCol];
+        });
+        continue;
+      }
+      break;
+    }
 
     if (linksErr) {
       await db.from('mega_bundles').delete().eq('id', bundleId);
@@ -2446,7 +2529,7 @@ async function startServer() {
     res.status(201).json({
       bundle: normalizeMegaBundleAdmin(
         createdBundle as Record<string, unknown> & { id: string },
-        (insertedLinks || []) as Array<Record<string, unknown>>,
+        insertedLinks || [],
       ),
     });
   });
@@ -2546,18 +2629,41 @@ async function startServer() {
       return;
     }
 
-    const { data: insertedLinks, error: insErr } = await db
-      .from('mega_bundle_links')
-      .insert(
-        data.links.map((link, idx) => ({
-          bundle_id: id,
-          link_name: link.link_name,
-          drive_url: link.drive_url,
-          sort_order: idx,
-        })),
-      )
-      .select('*')
-      .order('sort_order', { ascending: true });
+    const linkPayloads: Array<Record<string, unknown>> = data.links.map((link, idx) => ({
+      bundle_id: id,
+      link_name: link.link_name,
+      drive_url: link.drive_url,
+      sort_order: idx,
+    }));
+
+    let insertedLinks: Array<Record<string, unknown>> | null = null;
+    let insErr: { code?: string; message?: string } | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const resLinks = await db
+        .from('mega_bundle_links')
+        .insert(linkPayloads)
+        .select('*')
+        .order('sort_order', { ascending: true });
+      if (!resLinks.error) {
+        insertedLinks = (resLinks.data || []) as Array<Record<string, unknown>>;
+        insErr = null;
+        break;
+      }
+      insErr = resLinks.error;
+      const nullCol = extractNullColumnFromError(insErr);
+      if (nullCol && linkPayloads[0] && !(nullCol in linkPayloads[0])) {
+        linkPayloads.forEach((row, idx) => {
+          row[nullCol] = buildMegaBundleLinkLegacyColumnValue(
+            nullCol,
+            data.links[idx],
+            id,
+            idx,
+          );
+        });
+        continue;
+      }
+      break;
+    }
 
     if (insErr) {
       res.status(400).json({ error: insErr.message || 'Unable to save reordered links.' });
@@ -2567,7 +2673,7 @@ async function startServer() {
     res.json({
       bundle: normalizeMegaBundleAdmin(
         updatedBundle as Record<string, unknown> & { id: string },
-        (insertedLinks || []) as Array<Record<string, unknown>>,
+        insertedLinks || [],
       ),
     });
   });
@@ -3083,6 +3189,8 @@ async function startServer() {
       serviceRoleConfigured: Boolean(SUPABASE_SERVICE_ROLE_KEY),
       jjumaWebhookSecretConfigured: Boolean(JJUMA_WEBHOOK_SECRET),
       supabaseUrlConfigured: Boolean(SUPABASE_URL),
+      emailServiceConfigured: Boolean(RESEND_API_KEY && isValidSenderAddress(EMAIL_FROM)),
+      emailProvider: 'resend',
     });
   });
 
@@ -3096,6 +3204,107 @@ async function startServer() {
     res.json({
       orders: ordersRes.data || [],
       events: eventsRes.error ? [] : eventsRes.data || [],
+    });
+  });
+
+  app.post('/api/admin/orders/:id/email', requireAdmin, async (req: AdminRequest, res: Response) => {
+    const orderId = String(req.params.id || '').trim();
+    if (!orderId) {
+      res.status(400).json({ error: 'Order ID is required.' });
+      return;
+    }
+
+    const db = getPrivilegedAdminClient(req);
+    const { data: order, error: orderErr } = await db
+      .from('payment_orders')
+      .select('*')
+      .eq('id', orderId)
+      .single();
+
+    if (orderErr || !order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const authoritativeRecipient = normalizeCustomerEmail(
+      typeof order.customer_email === 'string' ? order.customer_email : '',
+    );
+    const body = (req.body || {}) as {
+      recipient?: unknown;
+      subject?: unknown;
+      message?: unknown;
+    };
+
+    if (
+      typeof body.recipient === 'string' &&
+      body.recipient.trim() &&
+      normalizeCustomerEmail(body.recipient) !== authoritativeRecipient
+    ) {
+      res.status(400).json({
+        error: 'Recipient address must match the customer email stored on this order.',
+      });
+      return;
+    }
+
+    const validation = validateOrderEmailPayload({
+      recipient: authoritativeRecipient,
+      subject: body.subject,
+      message: body.message,
+    });
+    if (!validation.valid || !validation.recipient || !validation.subject || !validation.message) {
+      res.status(400).json({ error: validation.error || 'Invalid email fields.' });
+      return;
+    }
+
+    const sendResult = await sendEmailViaResend({
+      apiKey: RESEND_API_KEY,
+      from: EMAIL_FROM,
+      replyTo: EMAIL_REPLY_TO || req.admin?.email || DEFAULT_ADMIN_EMAIL,
+      to: validation.recipient,
+      subject: validation.subject,
+      text: validation.message,
+    });
+
+    const orderReference = String(order.order_reference || order.id).slice(0, 64);
+
+    if (sendResult.configured) {
+      const eventClient = adminSupabase || db;
+      await eventClient
+        .from('payment_events')
+        .insert({
+          order_id: order.id,
+          jjuma_transaction_id: order.jjuma_transaction_id ? String(order.jjuma_transaction_id) : null,
+          event_type: sendResult.ok ? 'admin_email_sent' : 'admin_email_failed',
+          processing_status: sendResult.ok ? 'sent' : 'failed',
+          diagnostic_info: buildEmailAuditDiagnosticInfo({
+            orderReference,
+            recipient: validation.recipient,
+            subject: validation.subject,
+            status: sendResult.ok ? 'sent' : 'failed',
+            providerMessageId: sendResult.messageId,
+            error: sendResult.error,
+          }),
+        })
+        .then(() => undefined, () => undefined);
+    }
+
+    if (!sendResult.ok) {
+      res.status(sendResult.statusCode).json({
+        error: sendResult.error || 'Unable to send email.',
+        emailServiceConfigured: sendResult.configured,
+      });
+      return;
+    }
+
+    const sentAt = new Date().toISOString();
+    res.json({
+      ok: true,
+      orderId: order.id,
+      orderReference,
+      recipient: validation.recipient,
+      subject: validation.subject,
+      messageId: sendResult.messageId,
+      sentAt,
     });
   });
 

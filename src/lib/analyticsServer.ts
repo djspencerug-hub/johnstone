@@ -72,7 +72,7 @@ export function isMissingAnalyticsSchemaError(
     code === 'PGRST204' ||
     code === '42P01' ||
     code === '42703' ||
-    /analytics_events|analytics_sessions|historical_download_clicks|download_clicks_total|does not exist|schema cache/i.test(
+    /(relation|table|column).*(does not exist|not found)|could not find the (table|column).*schema cache/i.test(
       msg,
     )
   );

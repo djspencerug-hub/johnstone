@@ -327,3 +327,103 @@ export function parseProductDeliveryLinks(
 
   return items;
 }
+
+export function isMissingMegaBundleTableError(
+  err: { code?: string | null; message?: string | null } | null | undefined,
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  if (code === 'PGRST205' || code === '42P01') return true;
+  const msg = String(err.message || '');
+  return /(relation|table)\s+["']?(public\.)?(mega_bundles|mega_bundle_links|purchase_entitlements)["']?\s+(does not exist|not found)|could not find the table\s+["']?(public\.)?(mega_bundles|mega_bundle_links|purchase_entitlements)["']?\s+in the schema cache/i.test(
+    msg,
+  );
+}
+
+export function extractNullColumnFromError(
+  err: { code?: string | null; message?: string | null } | null | undefined,
+): string | null {
+  if (!err) return null;
+  const msg = String(err.message || '');
+  const match = msg.match(/null value in column\s+["']?([a-z0-9_]+)["']?/i);
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+export function extractMissingColumnFromError(
+  err: { code?: string | null; message?: string | null } | null | undefined,
+): string | null {
+  if (!err) return null;
+  const msg = String(err.message || '');
+  const pgrstMatch = msg.match(/could not find the ['"]([a-z0-9_]+)['"] column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1].toLowerCase();
+  const pgMatch = msg.match(/column\s+["']?([a-z0-9_]+)["']?\s+(?:of relation .* )?does not exist/i);
+  return pgMatch?.[1] ? pgMatch[1].toLowerCase() : null;
+}
+
+export function buildMegaBundleLegacyColumnValue(
+  columnName: string,
+  data: {
+    name: string;
+    description: string;
+    price_ugx: number;
+    cover_url: string;
+    is_active: boolean;
+    show_on_storefront: boolean;
+    sort_order: number;
+    links: Array<{ link_name: string; drive_url: string; sort_order: number }>;
+  },
+  adminUserId?: string,
+): unknown {
+  const col = columnName.toLowerCase();
+  if (col === 'title' || col === 'bundle_name' || col === 'bundle_title' || col === 'label') {
+    return data.name;
+  }
+  if (col === 'slug') {
+    const base = data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return `${base || 'mega-bundle'}-${Date.now().toString(36)}`;
+  }
+  if (col === 'price' || col === 'amount' || col === 'selling_price' || col === 'ugx_price') {
+    return data.price_ugx;
+  }
+  if (col === 'currency') return 'UGX';
+  if (
+    col === 'drive_url' ||
+    col === 'google_drive_url' ||
+    col === 'download_url' ||
+    col === 'url' ||
+    col === 'link'
+  ) {
+    return data.links[0]?.drive_url || '';
+  }
+  if (col === 'links' || col === 'drive_links' || col === 'delivery_links') {
+    return data.links;
+  }
+  if (col === 'active' || col === 'enabled' || col === 'published') return data.is_active;
+  if (col === 'visible') return data.show_on_storefront;
+  if (col === 'cover' || col === 'image_url' || col === 'artwork_url') return data.cover_url;
+  if (col === 'user_id' || col === 'created_by' || col === 'owner_id') return adminUserId || null;
+  if (col === 'created_at' || col === 'updated_at') return new Date().toISOString();
+  return '';
+}
+
+export function buildMegaBundleLinkLegacyColumnValue(
+  columnName: string,
+  link: { link_name: string; drive_url: string },
+  bundleId: string,
+  sortOrder: number,
+): unknown {
+  const col = columnName.toLowerCase();
+  if (col === 'name' || col === 'title' || col === 'label') return link.link_name;
+  if (col === 'url' || col === 'link' || col === 'link_url' || col === 'google_drive_url') {
+    return link.drive_url;
+  }
+  if (col === 'bundle_id' || col === 'mega_bundle_id') return bundleId;
+  if (col === 'position' || col === 'display_order' || col === 'order_index') return sortOrder;
+  if (col === 'created_at' || col === 'updated_at') return new Date().toISOString();
+  return '';
+}
+
